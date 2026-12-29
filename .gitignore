@@ -1,0 +1,18 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+**/build/
+app/.cxx/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Signing keys & secrets
+*.jks
+*.keystore
+*.p12
+
+# Artifacts
+dist/
+*.apk
