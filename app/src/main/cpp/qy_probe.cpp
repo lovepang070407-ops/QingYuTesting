@@ -1,6 +1,7 @@
 #include "qy_syscall.h"
 
 #include <jni.h>
+#include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -920,11 +921,44 @@ static void measureSyscall(int warmup, int iters, Fn fn,
     p90 = samples[(size_t)(iters * 90 / 100)];
 }
 
+// 9. 全量交错式系统调用侧信道矩阵 (消除变频漂移，直接计算相对 getpid 倍率)
+template <typename FnBase, typename FnTgt>
+static void measureInterleaved(int warmup, int iters, FnBase baseFn, FnTgt tgtFn,
+                               uint64_t &baseMed,
+                               uint64_t &p10, uint64_t &med, uint64_t &p90) {
+    auto nowNs = []() -> uint64_t {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    };
+    for (int i = 0; i < warmup; i++) {
+        baseFn();
+        tgtFn();
+    }
+    std::vector<uint64_t> bs((size_t)iters), ts((size_t)iters);
+    for (int i = 0; i < iters; i++) {
+        uint64_t a = nowNs();
+        baseFn();
+        uint64_t b = nowNs();
+        bs[(size_t)i] = b - a;
+
+        a = nowNs();
+        tgtFn();
+        b = nowNs();
+        ts[(size_t)i] = b - a;
+    }
+    std::sort(bs.begin(), bs.end());
+    std::sort(ts.begin(), ts.end());
+    baseMed = bs[(size_t)(iters / 2)];
+    p10 = ts[(size_t)(iters * 10 / 100)];
+    med = ts[(size_t)(iters / 2)];
+    p90 = ts[(size_t)(iters * 90 / 100)];
+}
+
 ProbeItem probeSyscallTiming() {
-    ProbeItem item{"syscall_matrix", "timing", "非对称系统调用探针矩阵 (fa vs fa2 / kretprobe)", "SUN", "", ""};
-    const int W = 60;
+    ProbeItem item{"syscall_matrix", "timing", "交错式系统调用侧信道矩阵 (vs getpid / fa2)", "SUN", "", ""};
+    const int W = 80;
     const int N = 500;
-    int selfUid = (int)getuid();
     int hostFd = (int)qy_sys_openat(AT_FDCWD, "/system/etc/hosts", O_RDONLY | O_CLOEXEC, 0);
     uint8_t rawSt[512]{};
     uint8_t rawUts[512]{};
@@ -932,83 +966,199 @@ ProbeItem probeSyscallTiming() {
     struct qy_kstatfs kfs{};
     char rlBuf[256]{};
 
+    auto baseFn = []() { qy_sys_getpid(); };
+
     struct Row {
         const char *name;
-        uint64_t p10, med, p90;
+        uint64_t baseMed, p10, med, p90;
+        double ratio;
     };
     std::vector<Row> rows;
-    auto runRow = [&](const char *name, auto fn) -> uint64_t {
-        uint64_t p10 = 0, med = 0, p90 = 0;
-        measureSyscall(W, N, fn, p10, med, p90);
-        rows.push_back({name, p10, med, p90});
-        return med;
+    auto runRow = [&](const char *name, auto fn) -> Row {
+        uint64_t bm = 0, p10 = 0, med = 0, p90 = 0;
+        measureInterleaved(W, N, baseFn, fn, bm, p10, med, p90);
+        double ratio = (bm > 0) ? ((double)med / (double)bm) : 0.0;
+        Row r{name, bm, p10, med, p90, ratio};
+        rows.push_back(r);
+        return r;
     };
 
-    uint64_t mPid = runRow("getpid (base)", []() { qy_sys_getpid(); });
-    runRow("gettid (base)", []() { qy_sys_gettid(); });
-    runRow("uname (base)", [&]() { qy_sys_uname(rawUts); });
-    uint64_t mFaSu = runRow("faccessat(su)", []() { qy_sys_faccessat(AT_FDCWD, "/system/bin/su", F_OK); });
-    uint64_t mFa2Su = runRow("faccessat2(su)", []() { qy_sys_faccessat2(AT_FDCWD, "/system/bin/su", F_OK, 0); });
-    uint64_t mFaH = runRow("faccessat(hosts)", []() { qy_sys_faccessat(AT_FDCWD, "/system/etc/hosts", F_OK); });
-    uint64_t mFa2H = runRow("faccessat2(hosts)", []() { qy_sys_faccessat2(AT_FDCWD, "/system/etc/hosts", F_OK, 0); });
-    uint64_t mNewStat = runRow("newfstatat(hosts)", [&]() { qy_sys_newfstatat(AT_FDCWD, "/system/etc/hosts", rawSt, 0); });
-    uint64_t mFstat = (hostFd >= 0) ? runRow("fstat(hosts_fd)", [&]() { qy_sys_fstat(hostFd, rawSt); }) : 0;
-    uint64_t mStatx = runRow("statx(hosts)", [&]() { qy_sys_statx(AT_FDCWD, "/system/etc/hosts", 0, STATX_BASIC_STATS, &sx); });
-    uint64_t mReadlink = runRow("readlinkat(exe)", [&]() { qy_sys_readlinkat(AT_FDCWD, "/proc/self/exe", rlBuf, sizeof(rlBuf) - 1); });
-    uint64_t mStatfs = runRow("statfs(hosts)", [&]() { qy_sys_statfs("/system/etc/hosts", &kfs); });
-    uint64_t mFstatfs = (hostFd >= 0) ? runRow("fstatfs(hosts_fd)", [&]() { qy_sys_fstatfs(hostFd, &kfs); }) : 0;
-    uint64_t mGetPrio = runRow("getpriority(0)", []() { qy_sys_getpriority(PRIO_PROCESS, 0); });
-    uint64_t mIoPrio = runRow("ioprio_get(self)", []() { qy_sys_ioprio_get(1, 0); });
+    Row rTid = runRow("gettid", []() { qy_sys_gettid(); });
+    Row rUname = runRow("uname", [&]() { qy_sys_uname(rawUts); });
+    Row rGetPrio = runRow("getpriority(0)", []() { qy_sys_getpriority(PRIO_PROCESS, 0); });
+    Row rIoPrio = runRow("ioprio_get(self)", []() { qy_sys_ioprio_get(1, 0); });
+    Row rFaSu = runRow("faccessat(su)", []() { qy_sys_faccessat(AT_FDCWD, "/system/bin/su", F_OK); });
+    Row rFa2Su = runRow("faccessat2(su)", []() { qy_sys_faccessat2(AT_FDCWD, "/system/bin/su", F_OK, 0); });
+    Row rFa2Nfl = runRow("faccessat2(su,NFL)", []() { qy_sys_faccessat2(AT_FDCWD, "/system/bin/su", F_OK, 0x100); });
+    Row rFaH = runRow("faccessat(hosts)", []() { qy_sys_faccessat(AT_FDCWD, "/system/etc/hosts", F_OK); });
+    Row rFa2H = runRow("faccessat2(hosts)", []() { qy_sys_faccessat2(AT_FDCWD, "/system/etc/hosts", F_OK, 0); });
+    Row rNewStat = runRow("newfstatat(hosts)", [&]() { qy_sys_newfstatat(AT_FDCWD, "/system/etc/hosts", rawSt, 0); });
+    Row rFstat = (hostFd >= 0) ? runRow("fstat(hosts_fd)", [&]() { qy_sys_fstat(hostFd, rawSt); }) : Row{"fstat", 0, 0, 0, 0, 0};
+    Row rStatx = runRow("statx(hosts)", [&]() { qy_sys_statx(AT_FDCWD, "/system/etc/hosts", 0, STATX_BASIC_STATS, &sx); });
+    Row rReadlink = runRow("readlinkat(exe)", [&]() { qy_sys_readlinkat(AT_FDCWD, "/proc/self/exe", rlBuf, sizeof(rlBuf) - 1); });
+    Row rStatfs = runRow("statfs(hosts)", [&]() { qy_sys_statfs("/system/etc/hosts", &kfs); });
+    Row rFstatfs = (hostFd >= 0) ? runRow("fstatfs(hosts_fd)", [&]() { qy_sys_fstatfs(hostFd, &kfs); }) : Row{"fstatfs", 0, 0, 0, 0, 0};
+    Row rOpath = runRow("openat(O_PATH)+cl", []() {
+        long f = qy_sys_openat(AT_FDCWD, "/system/etc/hosts", 0x200000 | O_CLOEXEC, 0);
+        if (f >= 0) qy_sys_close((int)f);
+    });
     runRow("openat+close(hosts)", []() {
         long f = qy_sys_openat(AT_FDCWD, "/system/etc/hosts", O_RDONLY | O_CLOEXEC, 0);
         if (f >= 0) qy_sys_close((int)f);
     });
     if (hostFd >= 0) qy_sys_close(hostFd);
 
-    item.detail = "500次采样 (单位 ns: p10 / median / p90)\n";
+    item.detail = "500次交错采样 (ns: p10 / med / p90 | base=getpid | ratio=med/base)\n";
     for (const auto &r : rows) {
-        char line[128];
-        snprintf(line, sizeof(line), "%-20s %6llu / %6llu / %6llu\n",
-                 r.name, (unsigned long long)r.p10,
-                 (unsigned long long)r.med, (unsigned long long)r.p90);
+        char line[160];
+        snprintf(line, sizeof(line), "%-20s %5llu / %5llu / %5llu | base=%4llu | %.2fx\n",
+                 r.name, (unsigned long long)r.p10, (unsigned long long)r.med,
+                 (unsigned long long)r.p90, (unsigned long long)r.baseMed, r.ratio);
         item.detail += line;
     }
 
     int flags = 0;
     std::vector<std::string> hits;
-    auto checkPair = [&](const char *tag, uint64_t fast, uint64_t slow, double ratio, uint64_t minDiff) {
-        if (fast > 0 && slow > fast * ratio && (slow - fast) > minDiff) {
+    auto checkRatio = [&](const char *tag, const Row &r, double maxRatio, uint64_t minDiff) {
+        if (r.baseMed > 0 && r.ratio > maxRatio && r.med > r.baseMed + minDiff) {
             flags++;
             char b[160];
-            snprintf(b, sizeof(b), "%s: %llu vs %llu ns (%.2fx, +%llu ns)",
-                     tag, (unsigned long long)fast, (unsigned long long)slow,
-                     (double)slow / (double)fast, (unsigned long long)(slow - fast));
+            snprintf(b, sizeof(b), "%s=%.2fx (%llu vs %llu ns)",
+                     tag, r.ratio, (unsigned long long)r.med, (unsigned long long)r.baseMed);
             hits.emplace_back(b);
-            item.detail += std::string("\n[不对称] ") + b;
+            item.detail += std::string("\n[高倍率陷阱疑似] ") + b;
+        }
+    };
+    auto checkPair = [&](const char *tag, uint64_t a, uint64_t b, double maxRatio, uint64_t minDiff) {
+        if (a > 0 && b > a * maxRatio && (b - a) > minDiff) {
+            flags++;
+            char buf[160];
+            snprintf(buf, sizeof(buf), "%s: %llu vs %llu ns (%.2fx)",
+                     tag, (unsigned long long)a, (unsigned long long)b, (double)b / (double)a);
+            hits.emplace_back(buf);
+            item.detail += std::string("\n[成对不对称] ") + buf;
         }
     };
 
-    checkPair("fa2/fa(su)", mFaSu, mFa2Su, 1.2, 120);
-    checkPair("fa2/fa(hosts)", mFaH, mFa2H, 1.15, 120);
-    checkPair("getpriority/getpid", mPid, mGetPrio, 8.0, 1200);
-    checkPair("ioprio_get/getpid", mPid, mIoPrio, 8.0, 1200);
-    checkPair("fstat/getpid", mPid, mFstat, 12.0, 1500);
-    checkPair("fstatfs/getpid", mPid, mFstatfs, 12.0, 1500);
-    checkPair("readlinkat/getpid", mPid, mReadlink, 12.0, 2000);
-    checkPair("newfstatat/statx", mStatx, mNewStat, 2.0, 800);
-    checkPair("statx/newfstatat", mNewStat, mStatx, 2.0, 800);
-    checkPair("statfs/fstatfs", mFstatfs, mStatfs, 3.0, 1500);
-    (void)selfUid;
+    checkRatio("getpriority/getpid", rGetPrio, 1.80, 180);
+    checkRatio("ioprio_get/getpid", rIoPrio, 2.05, 220);
+    checkRatio("fstat/getpid", rFstat, 3.20, 450);
+    checkRatio("fstatfs/getpid", rFstatfs, 3.00, 400);
+
+    checkPair("fa2/fa(su)", rFaSu.med, rFa2Su.med, 1.25, 130);
+    checkPair("fa/fa2(su)", rFa2Su.med, rFaSu.med, 1.25, 130);
+    checkPair("fa2/fa(hosts)", rFaH.med, rFa2H.med, 1.20, 130);
+    checkPair("fa2_nfl/fa2(su)", rFa2Su.med, rFa2Nfl.med, 1.25, 130);
+    checkPair("newfstatat/statx", rStatx.med, rNewStat.med, 1.40, 300);
+    checkPair("statx/newfstatat", rNewStat.med, rStatx.med, 1.40, 300);
+    checkRatio("faccessat(su)/getpid", rFaSu, 6.20, 900);
+    checkRatio("faccessat2(su)/getpid", rFa2Su, 6.20, 900);
+    checkRatio("readlinkat/getpid", rReadlink, 13.50, 2000);
+    (void)rTid; (void)rUname; (void)rStatfs; (void)rOpath;
 
     if (flags >= 2) {
         item.weather = "RAIN";
-        item.summary = "命中 " + std::to_string(flags) + " 项系统调用不对称延迟（疑似存在 kprobe/kretprobe 钩子）";
+        item.summary = "命中 " + std::to_string(flags) + " 项交错式侧信道异常: " + hits[0] + " 等";
     } else if (flags == 1) {
         item.weather = "CLOUD";
-        item.summary = "发现 1 项不对称延迟: " + hits[0];
+        item.summary = "发现 1 项侧信道偏差: " + hits[0];
     } else {
-        item.summary = "fa=" + std::to_string(mFaSu) + "ns · fa2=" + std::to_string(mFa2Su) +
-                       "ns · prio=" + std::to_string(mGetPrio) + "ns · fstat=" + std::to_string(mFstat) + "ns";
+        char sum[224];
+        snprintf(sum, sizeof(sum), "prio=%.2fx · io=%.2fx · fa=%.2fx · fa2=%.2fx · fstat=%.2fx",
+                 rGetPrio.ratio, rIoPrio.ratio, rFaSu.ratio, rFa2Su.ratio, rFstat.ratio);
+        item.summary = sum;
+    }
+    return item;
+}
+
+ProbeItem probeVfsEdgeCases() {
+    ProbeItem item{"vfs_edge_cases", "vfs", "VFS 长路径边界 / O_PATH / map_files 探测", "SUN", "", ""};
+    const char *canon = "/system/etc/hosts";
+    struct statx sxBase{};
+    long rBase = qy_sys_statx(AT_FDCWD, canon, 0, STATX_BASIC_STATS, &sxBase);
+
+    std::string p280 = "/system/";
+    while (p280.size() < 268) p280 += "./";
+    p280 += "etc/hosts";
+
+    std::string p420 = "/system/";
+    while (p420.size() < 408) p420 += "./";
+    p420 += "etc/hosts";
+
+    struct statx sx280{}, sx420{};
+    long r280 = qy_sys_statx(AT_FDCWD, p280.c_str(), 0, STATX_BASIC_STATS, &sx280);
+    long r420 = qy_sys_statx(AT_FDCWD, p420.c_str(), 0, STATX_BASIC_STATS, &sx420);
+
+    int rain = 0;
+    char buf[384];
+    snprintf(buf, sizeof(buf),
+             "base(len=%zu): r=%ld dev=%u:%u ino=%llu\n"
+             "p280(len=%zu): r=%ld dev=%u:%u ino=%llu\n"
+             "p420(len=%zu): r=%ld dev=%u:%u ino=%llu\n",
+             strlen(canon), rBase, sxBase.stx_dev_major, sxBase.stx_dev_minor, (unsigned long long)sxBase.stx_ino,
+             p280.size(), r280, sx280.stx_dev_major, sx280.stx_dev_minor, (unsigned long long)sx280.stx_ino,
+             p420.size(), r420, sx420.stx_dev_major, sx420.stx_dev_minor, (unsigned long long)sx420.stx_ino);
+    item.detail = buf;
+
+    if (rBase == 0) {
+        if ((r280 == 0 && (sx280.stx_ino != sxBase.stx_ino || sx280.stx_dev_major != sxBase.stx_dev_major || sx280.stx_dev_minor != sxBase.stx_dev_minor)) ||
+            (r420 == 0 && (sx420.stx_ino != sxBase.stx_ino || sx420.stx_dev_major != sxBase.stx_dev_major || sx420.stx_dev_minor != sxBase.stx_dev_minor))) {
+            rain++;
+            item.detail += "  -> 异常：长路径 statx dev/ino 与短路径不一致（疑绕过固定长度 VFS Hook）！\n";
+        }
+    }
+
+    long opFd = qy_sys_openat(AT_FDCWD, canon, 0x200000 | O_CLOEXEC, 0);
+    std::string opLink = "(err)";
+    if (opFd >= 0) {
+        char fdp[64], rl[384]{};
+        snprintf(fdp, sizeof(fdp), "/proc/self/fd/%ld", opFd);
+        long n = qy_sys_readlinkat(AT_FDCWD, fdp, rl, sizeof(rl) - 1);
+        if (n > 0) opLink.assign(rl, (size_t)n);
+        qy_sys_close((int)opFd);
+    }
+    item.detail += "O_PATH fd-> " + opLink + "\n";
+    if (opLink.find("/data/") != std::string::npos || opLink.find("modules") != std::string::npos) {
+        rain++;
+        item.detail += "  -> 异常：O_PATH 句柄 readlink 暴露真实路径！\n";
+    }
+
+    std::string maps = readRawFile("/proc/self/maps", 512 * 1024);
+    int mfChecked = 0, mfLeaked = 0;
+    size_t pos = 0;
+    while (pos < maps.size() && mfChecked < 25) {
+        size_t nl = maps.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? maps.substr(pos) : maps.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? maps.size() : nl + 1;
+        unsigned long long ms = 0, me = 0;
+        char perms[8]{};
+        if (sscanf(line.c_str(), "%llx-%llx %7s", &ms, &me, perms) != 3) continue;
+        if (perms[2] != 'x') continue;
+        size_t sp = line.find('/');
+        if (sp == std::string::npos) continue;
+        std::string pth = line.substr(sp);
+        if (pth.find("/system/") != 0 && pth.find("/apex/") != 0 && pth.find("/vendor/") != 0) continue;
+
+        char mfp[96], mfl[384]{};
+        snprintf(mfp, sizeof(mfp), "/proc/self/map_files/%llx-%llx", ms, me);
+        long n = qy_sys_readlinkat(AT_FDCWD, mfp, mfl, sizeof(mfl) - 1);
+        if (n > 0) {
+            mfChecked++;
+            std::string tgt(mfl, (size_t)n);
+            if (tgt.find("/data/") != std::string::npos || tgt.find("modules") != std::string::npos) {
+                mfLeaked++;
+                item.detail += "[map_files泄露] " + pth + " -> " + tgt + "\n";
+            }
+        }
+    }
+    item.detail += "map_files 抽检=" + std::to_string(mfChecked) + " 泄露=" + std::to_string(mfLeaked) + "\n";
+    if (mfLeaked > 0) rain++;
+
+    if (rain > 0) {
+        item.weather = "RAIN";
+        item.summary = "命中 " + std::to_string(rain) + " 项长路径 / O_PATH / map_files 破绽！";
+    } else {
+        item.summary = "280B/420B 长路径、O_PATH 与 map_files(" + std::to_string(mfChecked) + ") 均一致";
     }
     return item;
 }
@@ -1363,8 +1513,24 @@ std::string collectSystemMountsText() {
 
 } // namespace
 
+static void qyReportStep(JNIEnv *env, jclass cls, const char *name) {
+    __android_log_print(ANDROID_LOG_INFO, "QY", "START %s", name);
+    if (!cls) return;
+    jmethodID mid = env->GetStaticMethodID(cls, "reportStep", "(Ljava/lang/String;)V");
+    if (!mid) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
+    jstring js = env->NewStringUTF(name);
+    if (js) {
+        env->CallStaticVoidMethod(cls, mid, js);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(js);
+    }
+}
+
 extern "C" JNIEXPORT jstring JNICALL
-Java_qy_android_test_NativeProbe_runNativeAudit(JNIEnv *env, jclass, jintArray watchUidsArr, jstring dataDirStr, jstring extDirStr) {
+Java_qy_android_test_NativeProbe_runNativeAudit(JNIEnv *env, jclass cls, jintArray watchUidsArr, jstring dataDirStr, jstring extDirStr) {
     std::string extDir;
     if (extDirStr) {
         const char *utf = env->GetStringUTFChars(extDirStr, nullptr);
@@ -1392,18 +1558,23 @@ Java_qy_android_test_NativeProbe_runNativeAudit(JNIEnv *env, jclass, jintArray w
     }
 
     std::vector<ProbeItem> items;
-    items.push_back(probeSvcVsLibc());
-    items.push_back(probeVfsIntegrity());
-    items.push_back(probeMounts());
-    items.push_back(probeSelinux());
-    items.push_back(probeSuUidAndZw(watchUids));
-    items.push_back(probePropIntegrity());
-    items.push_back(probeMapsAndHiddenElf(dataDir));
-    items.push_back(probeNativeHooks(env));
-    items.push_back(probeSyscallTiming());
-    items.push_back(probeZwBehavior(extDir));
-    items.push_back(probeProcEnviron());
-    items.push_back(probeLinkerIntegrity());
+    auto runOne = [&](const char *name, ProbeItem &&res) {
+        __android_log_print(ANDROID_LOG_INFO, "QY", "DONE  %s (%s)", name, res.weather.c_str());
+        items.push_back(std::move(res));
+    };
+    qyReportStep(env, cls, "svc_vs_libc");          runOne("svc_vs_libc", probeSvcVsLibc());
+    qyReportStep(env, cls, "vfs_canon_fd");         runOne("vfs_canon_fd", probeVfsIntegrity());
+    qyReportStep(env, cls, "mount_scan");           runOne("mount_scan", probeMounts());
+    qyReportStep(env, cls, "selinux_audit");        runOne("selinux_audit", probeSelinux());
+    qyReportStep(env, cls, "su_uid_zw");            runOne("su_uid_zw", probeSuUidAndZw(watchUids));
+    qyReportStep(env, cls, "prop_integrity");       runOne("prop_integrity", probePropIntegrity());
+    qyReportStep(env, cls, "mem_maps_elf");         runOne("mem_maps_elf", probeMapsAndHiddenElf(dataDir));
+    qyReportStep(env, cls, "native_inline_hook");   runOne("native_inline_hook", probeNativeHooks(env));
+    qyReportStep(env, cls, "syscall_matrix");       runOne("syscall_matrix", probeSyscallTiming());
+    qyReportStep(env, cls, "vfs_edge_cases");       runOne("vfs_edge_cases", probeVfsEdgeCases());
+    qyReportStep(env, cls, "zw_behavior");          runOne("zw_behavior", probeZwBehavior(extDir));
+    qyReportStep(env, cls, "proc_environ");         runOne("proc_environ", probeProcEnviron());
+    qyReportStep(env, cls, "linker_audit");         runOne("linker_audit", probeLinkerIntegrity());
 
     std::string json = "[";
     for (size_t i = 0; i < items.size(); i++) {
@@ -1631,7 +1802,38 @@ Java_qy_android_test_NativeProbe_runSelinuxOracle(JNIEnv *env, jclass) {
                   " av=" + std::to_string(accessReadable) + ")，未见新增域或权限泄露";
     }
 
-    std::string detail = std::string(hdr) + "\n[Context]\n" + ctxLog + "\n[ComputeAV]\n" + avLog + "\n[OverStripCheck]\n" + stripLog;
+    std::string seTimeLog;
+    if (ctxOracleValid || accessReadable) {
+        uint64_t b1 = 0, p10 = 0, med1 = 0, p90 = 0, b2 = 0, med2 = 0;
+        long tr = 0; int te = 0;
+        uint32_t tal = 0, tdec = 0, taa = 0, tad = 0, tseq = 0;
+        long trc = 0;
+        auto bFn = []() { qy_sys_getpid(); };
+        if (ctxOracleValid) {
+            measureInterleaved(20, 120, bFn, [&]() { testCtx("u:object_r:system_file:s0", tr, te); }, b1, p10, med1, p90);
+            measureInterleaved(20, 120, bFn, [&]() { testCtx("u:r:rs_core:s0", tr, te); }, b2, p10, med2, p90);
+            char tb[200];
+            snprintf(tb, sizeof(tb), "ctx(system_file)=%llu ns (%.2fx) | ctx(rs_core)=%llu ns (%.2fx)\n",
+                     (unsigned long long)med1, b1 ? (double)med1 / b1 : 0.0,
+                     (unsigned long long)med2, b2 ? (double)med2 / b2 : 0.0);
+            seTimeLog += tb;
+        }
+        if (accessReadable) {
+            measureInterleaved(20, 120, bFn, [&]() {
+                queryAccess("u:r:app_zygote:s0", "u:r:app_zygote:s0", clsProc, tal, tdec, taa, tad, tseq, trc);
+            }, b1, p10, med1, p90);
+            measureInterleaved(20, 120, bFn, [&]() {
+                queryAccess("u:r:system_server:s0", "u:r:system_server:s0", clsProc, tal, tdec, taa, tad, tseq, trc);
+            }, b2, p10, med2, p90);
+            char tb[220];
+            snprintf(tb, sizeof(tb), "av(app_zygote)=%llu ns (%.2fx) | av(system_server)=%llu ns (%.2fx)\n",
+                     (unsigned long long)med1, b1 ? (double)med1 / b1 : 0.0,
+                     (unsigned long long)med2, b2 ? (double)med2 / b2 : 0.0);
+            seTimeLog += tb;
+        }
+    }
+
+    std::string detail = std::string(hdr) + "\n[Context]\n" + ctxLog + "\n[ComputeAV]\n" + avLog + "\n[OverStripCheck]\n" + stripLog + "\n[Timing(ns)]\n" + seTimeLog;
     std::string json = "{\"weather\":\"" + jsonEscape(weather) + "\","
                        "\"summary\":\"" + jsonEscape(summary) + "\","
                        "\"detail\":\"" + jsonEscape(detail) + "\"}";

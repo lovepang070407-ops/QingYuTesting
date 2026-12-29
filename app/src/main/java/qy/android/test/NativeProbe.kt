@@ -19,6 +19,15 @@ object NativeProbe {
         System.loadLibrary("qyprobe")
     }
 
+    @Volatile
+    var stepListener: ((String) -> Unit)? = null
+
+    @JvmStatic
+    fun reportStep(step: String) {
+        android.util.Log.i("QY", "STEP: $step")
+        stepListener?.invoke(step)
+    }
+
     @JvmStatic
     external fun runNativeAudit(watchUids: IntArray, dataDir: String, extDir: String): String
 
@@ -57,8 +66,11 @@ object NativeProbe {
                 )
             )
         }
+        reportStep("cross_proc / app_zygote")
         out.addAll(CrossProcessProbe.runAll(context))
+        reportStep("key_attestation")
         out.add(KeyAttestationProbe.run())
+        reportStep("art_java_integrity")
         out.add(ArtProbe.run(context))
         return out
     }

@@ -66,6 +66,7 @@ fun QingYuScreen() {
 
     var results by remember { mutableStateOf<List<ProbeResult>>(emptyList()) }
     var running by remember { mutableStateOf(false) }
+    var activeStep by remember { mutableStateOf("") }
     var extraUidInput by remember { mutableStateOf("") }
     var expandedIds by remember { mutableStateOf(setOf<String>()) }
 
@@ -73,11 +74,15 @@ fun QingYuScreen() {
         if (running) return
         scope.launch {
             running = true
+            activeStep = "init"
+            NativeProbe.stepListener = { s -> scope.launch(Dispatchers.Main) { activeStep = s } }
             try {
                 results = withContext(Dispatchers.IO) {
                     NativeProbe.collectAudit(context, extraUidInput)
                 }
             } finally {
+                NativeProbe.stepListener = null
+                activeStep = ""
                 running = false
             }
         }
@@ -180,7 +185,12 @@ fun QingYuScreen() {
                             )
                         }
                     }
-                    if (running) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    if (running) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        if (activeStep.isNotEmpty()) {
+                            Text("正在检测: $activeStep", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                        }
+                    }
                 }
             }
 
