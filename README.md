@@ -24,3 +24,7 @@ Android 运行环境一致性与完整性基准检测工具（`qy.android.test`�
 ```bash
 ./gradlew assembleDebug
 ```
+
+## License
+
+This project is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
