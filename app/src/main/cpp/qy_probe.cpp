@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+extern char **environ;
+
 namespace {
 
 constexpr long QY_MAGIC_EXT4 = 0xEF53L;
@@ -64,8 +66,9 @@ std::string jsonEscape(const std::string &s) {
     return out;
 }
 
-std::string readRawFile(const char *path, size_t maxBytes = 512 * 1024) {
+std::string readRawFileRc(const char *path, long &openRc, size_t maxBytes = 512 * 1024) {
     long fd = qy_sys_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    openRc = fd;
     if (fd < 0) return "";
     std::string out;
     char buf[4096];
@@ -76,6 +79,11 @@ std::string readRawFile(const char *path, size_t maxBytes = 512 * 1024) {
     }
     qy_sys_close((int)fd);
     return out;
+}
+
+std::string readRawFile(const char *path, size_t maxBytes = 512 * 1024) {
+    long rc = 0;
+    return readRawFileRc(path, rc, maxBytes);
 }
 
 std::string fsMagicName(long t) {
@@ -371,7 +379,8 @@ ProbeItem probeMounts() {
         }
     }
 
-    std::string mst = readRawFile("/proc/self/mountstats");
+    long mstRc = 0;
+    std::string mst = readRawFileRc("/proc/self/mountstats", mstRc);
     auto countLines = [](const std::string &str) {
         int c = 0;
         size_t i = 0;
@@ -400,10 +409,10 @@ ProbeItem probeMounts() {
                     (!miThr.empty() && miCnt != miThrCnt) ||
                     (!miPid.empty() && miCnt != miPidCnt);
 
-    char buf[256];
+    char buf[320];
     snprintf(buf, sizeof(buf),
-             "挂载计数(mountinfo=%d mounts=%d mountstats=%d) · ROM原生overlay=%d · 可疑mi=%d ms=%d\n",
-             miCnt, msCnt, mstCnt, oemOvl, rain, msExtra);
+             "挂载计数(mi=%d thr=%d pid=%d mounts=%d mountstats=%d[rc=%ld]) · ROM原生overlay=%d · 可疑mi=%d ms=%d\n",
+             miCnt, miThrCnt, miPidCnt, msCnt, mstCnt, mstRc, oemOvl, rain, msExtra);
     item.detail = buf;
     if (!hits.empty()) item.detail += "\n" + hits;
 
@@ -414,7 +423,11 @@ ProbeItem probeMounts() {
         item.weather = "CLOUD";
         item.summary = "mountinfo / mounts / mountstats 条目数不一致，疑有局部过滤";
     } else {
-        item.summary = "三表挂载数一致，未见模块痕迹（忽略 " + std::to_string(oemOvl) + " 条 ROM 原生 overlay）";
+        if (mstCnt > 0) {
+            item.summary = "三表挂载数一致，未见模块痕迹（忽略 " + std::to_string(oemOvl) + " 条 ROM 原生 overlay）";
+        } else {
+            item.summary = "mountinfo/mounts 一致（mountstats 不可读 rc=" + std::to_string(mstRc) + "），忽略 " + std::to_string(oemOvl) + " 条 ROM overlay";
+        }
     }
     return item;
 }
@@ -504,7 +517,11 @@ ProbeItem probeSelinux() {
         item.weather = "CLOUD";
         item.summary = "SELinux Enforcing，但策略加载计数或上下文错误码存在差异";
     } else {
-        item.summary = "SELinux Enforcing (seq=0, pload=0)，探测上下文均与基准一致";
+        if (!haveStatus && enf.empty()) {
+            item.summary = "主进程受限 (selinuxfs rc=" + std::to_string(baseRc) + ")，请以 AppZygote Oracle 为准";
+        } else {
+            item.summary = "SELinux Enforcing (seq=" + std::to_string(seSeq) + ", pload=" + std::to_string(sePload) + ")，探测上下文均与基准一致";
+        }
     }
     return item;
 }
@@ -1037,50 +1054,73 @@ ProbeItem probeZwBehavior(const std::string &extFilesDir) {
     return item;
 }
 
-// 9c. /proc/self/environ 环境变量注入残留探测
+// 9c. 进程环境变量注入残留探测 (直接读取 environ + 可选交叉核对 /proc/self/environ)
 ProbeItem probeProcEnviron() {
     ProbeItem item{"proc_environ", "env", "进程环境变量注入残留探测", "SUN", "", ""};
-    std::string raw = readRawFile("/proc/self/environ", 128 * 1024);
-    if (raw.empty()) {
-        item.weather = "CLOUD";
-        item.summary = "无法读取 /proc/self/environ";
-        return item;
-    }
 
-    int rain = 0;
-    int total = 0;
-    std::string hits;
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t nul = raw.find('\0', pos);
-        std::string kv = (nul == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nul - pos);
-        pos = (nul == std::string::npos) ? raw.size() : nul + 1;
-        if (kv.empty()) continue;
-        total++;
-
+    auto hasCI = [](const std::string &h, const char *n) {
+        return strcasestr(h.c_str(), n) != nullptr;
+    };
+    auto isSuspicious = [&](const std::string &kv) {
         size_t eq = kv.find('=');
         std::string key = (eq != std::string::npos) ? kv.substr(0, eq) : kv;
-        auto hasCI = [](const std::string &h, const char *n) {
-            return strcasestr(h.c_str(), n) != nullptr;
-        };
+        return key == "LD_PRELOAD" || key == "LD_AUDIT" ||
+               hasCI(kv, "magisk") || hasCI(kv, "zygisk") ||
+               hasCI(kv, "lsposed") || hasCI(kv, "xposed") ||
+               hasCI(kv, "riru") || hasCI(kv, "kernelsu") ||
+               hasCI(kv, "apatch") || hasCI(kv, "frida") ||
+               hasCI(key, "KSU") || hasCI(kv, "/data/adb");
+    };
 
-        if (key == "LD_PRELOAD" || key == "LD_AUDIT" ||
-            hasCI(kv, "magisk") || hasCI(kv, "zygisk") ||
-            hasCI(kv, "lsposed") || hasCI(kv, "xposed") ||
-            hasCI(kv, "riru") || hasCI(kv, "kernelsu") ||
-            hasCI(kv, "apatch") || hasCI(kv, "frida") ||
-            hasCI(key, "KSU") || hasCI(kv, "/data/adb")) {
-            rain++;
-            hits += kv + "\n";
+    int rain = 0;
+    int memCnt = 0;
+    std::string hits;
+    if (environ) {
+        for (size_t i = 0; environ[i] != nullptr; i++) {
+            std::string kv(environ[i]);
+            if (kv.empty()) continue;
+            memCnt++;
+            if (isSuspicious(kv)) {
+                rain++;
+                hits += "[environ] " + kv + "\n";
+            }
         }
     }
-    item.detail = "已扫描环境变量数=" + std::to_string(total) + "\n";
+
+    long procRc = 0;
+    std::string raw = readRawFileRc("/proc/self/environ", procRc, 128 * 1024);
+    int procCnt = 0;
+    if (!raw.empty()) {
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nul = raw.find('\0', pos);
+            std::string kv = (nul == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nul - pos);
+            pos = (nul == std::string::npos) ? raw.size() : nul + 1;
+            if (kv.empty()) continue;
+            procCnt++;
+            if (isSuspicious(kv)) {
+                rain++;
+                hits += "[/proc] " + kv + "\n";
+            }
+        }
+    }
+
+    char statBuf[192];
+    snprintf(statBuf, sizeof(statBuf), "memory_environ=%d · proc_environ=%d (open_rc=%ld)\n",
+             memCnt, procCnt, procRc);
+    item.detail = statBuf;
     if (!hits.empty()) item.detail += "\n[命中]\n" + hits;
+
     if (rain > 0) {
         item.weather = "RAIN";
         item.summary = "发现 " + std::to_string(rain) + " 条可疑环境变量残留！";
+    } else if (memCnt == 0 && procCnt == 0) {
+        item.weather = "CLOUD";
+        item.summary = "environ 与 /proc/self/environ 均为空";
+    } else if (procRc < 0) {
+        item.summary = "memory_environ(" + std::to_string(memCnt) + " 条) 干净（/proc/self/environ rc=" + std::to_string(procRc) + "）";
     } else {
-        item.summary = "已扫描 " + std::to_string(total) + " 条环境变量，未见注入残留";
+        item.summary = "environ(" + std::to_string(memCnt) + ") 与 /proc(" + std::to_string(procCnt) + ") 均无注入残留";
     }
     return item;
 }
