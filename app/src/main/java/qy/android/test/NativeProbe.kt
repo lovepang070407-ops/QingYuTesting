@@ -72,6 +72,8 @@ object NativeProbe {
         out.add(KeyAttestationProbe.run())
         reportStep("art_java_integrity")
         out.add(ArtProbe.run(context))
+        reportStep("dev_debug_audit")
+        out.add(DevDebugProbe.run(context))
         return out
     }
 }

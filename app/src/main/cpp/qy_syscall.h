@@ -8,6 +8,12 @@
 #ifndef __NR_unlinkat
 #define __NR_unlinkat 35
 #endif
+#ifndef __NR_getdents64
+#define __NR_getdents64 61
+#endif
+#ifndef __NR_pread64
+#define __NR_pread64 67
+#endif
 #ifndef __NR_newfstatat
 #define __NR_newfstatat 79
 #endif
@@ -70,6 +76,12 @@ static inline long qy_sys_openat(int dfd, const char *path, int flags, int mode)
 }
 static inline long qy_sys_close(int fd) {
     return qy_raw_syscall6(__NR_close, fd, 0, 0, 0, 0, 0);
+}
+static inline long qy_sys_getdents64(int fd, void *dirp, unsigned int count) {
+    return qy_raw_syscall6(__NR_getdents64, fd, (long)dirp, count, 0, 0, 0);
+}
+static inline long qy_sys_pread64(int fd, void *buf, size_t count, long long offset) {
+    return qy_raw_syscall6(__NR_pread64, fd, (long)buf, (long)count, offset, 0, 0);
 }
 static inline long qy_sys_read(int fd, void *buf, size_t count) {
     return qy_raw_syscall6(__NR_read, fd, (long)buf, (long)count, 0, 0, 0);

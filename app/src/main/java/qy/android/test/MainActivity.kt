@@ -93,6 +93,15 @@ fun QingYuScreen() {
     val rainCount = results.count { it.weather == Weather.RAIN }
     val cloudCount = results.count { it.weather == Weather.CLOUD }
     val sunCount = results.count { it.weather == Weather.SUN }
+    val orderedResults = remember(results) {
+        results.sortedBy {
+            when (it.weather) {
+                Weather.RAIN -> 0
+                Weather.CLOUD -> 1
+                Weather.SUN -> 2
+            }
+        }
+    }
 
     val overallWeather = when {
         rainCount > 0 -> Weather.RAIN
@@ -123,7 +132,7 @@ fun QingYuScreen() {
                                 appendLine("- 系统: Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT}")
                                 appendLine("- 汇总: 晴=$sunCount 阴=$cloudCount 雨=$rainCount")
                                 appendLine()
-                                results.forEach {
+                                orderedResults.forEach {
                                     appendLine("## [${it.weather}] ${it.title} (${it.id})")
                                     appendLine("- 结论: ${it.summary}")
                                     appendLine("```text")
@@ -208,7 +217,7 @@ fun QingYuScreen() {
                 modifier = Modifier.fillMaxWidth()
             )
 
-            results.forEach { item ->
+            orderedResults.forEach { item ->
                 val expanded = expandedIds.contains(item.id)
                 val (badgeBg, badgeFg, badgeLabel) = when (item.weather) {
                     Weather.SUN -> Triple(Color(0xFF1B3A2B), Color(0xFFA5D6A7), "晴")

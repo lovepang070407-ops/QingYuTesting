@@ -87,6 +87,13 @@ std::string readRawFile(const char *path, size_t maxBytes = 512 * 1024) {
     return readRawFileRc(path, rc, maxBytes);
 }
 
+std::string trimCopy(const std::string &s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\n' || s[a] == '\r' || s[a] == '\t' || s[a] == '\0')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\t' || s[b - 1] == '\0')) b--;
+    return s.substr(a, b - a);
+}
+
 std::string fsMagicName(long t) {
     switch (t) {
         case QY_MAGIC_EROFS: return "erofs";
@@ -440,6 +447,7 @@ ProbeItem probeSelinux() {
     std::string attrCur = readRawFile("/proc/self/attr/current", 256);
 
     uint32_t seVer = 0, seEnf = 0, seSeq = 0, sePload = 0;
+    (void)seVer;
     bool haveStatus = false;
     {
         long fd = qy_sys_openat(AT_FDCWD, "/sys/fs/selinux/status", O_RDONLY | O_CLOEXEC, 0);
@@ -1029,32 +1037,18 @@ ProbeItem probeSyscallTiming() {
             item.detail += std::string("\n[高倍率陷阱疑似] ") + b;
         }
     };
-    auto checkPair = [&](const char *tag, uint64_t a, uint64_t b, double maxRatio, uint64_t minDiff) {
-        if (a > 0 && b > a * maxRatio && (b - a) > minDiff) {
-            flags++;
-            char buf[160];
-            snprintf(buf, sizeof(buf), "%s: %llu vs %llu ns (%.2fx)",
-                     tag, (unsigned long long)a, (unsigned long long)b, (double)b / (double)a);
-            hits.emplace_back(buf);
-            item.detail += std::string("\n[成对不对称] ") + buf;
-        }
-    };
 
     checkRatio("getpriority/getpid", rGetPrio, 1.80, 180);
     checkRatio("ioprio_get/getpid", rIoPrio, 2.05, 220);
     checkRatio("fstat/getpid", rFstat, 3.20, 450);
     checkRatio("fstatfs/getpid", rFstatfs, 3.00, 400);
 
-    checkPair("fa2/fa(su)", rFaSu.med, rFa2Su.med, 1.25, 130);
-    checkPair("fa/fa2(su)", rFa2Su.med, rFaSu.med, 1.25, 130);
-    checkPair("fa2/fa(hosts)", rFaH.med, rFa2H.med, 1.20, 130);
-    checkPair("fa2_nfl/fa2(su)", rFa2Su.med, rFa2Nfl.med, 1.25, 130);
-    checkPair("newfstatat/statx", rStatx.med, rNewStat.med, 1.40, 300);
-    checkPair("statx/newfstatat", rNewStat.med, rStatx.med, 1.40, 300);
+    // 成对对比统一放在双向交替的 stat_sidechannel 中完成，避免跨轮调频伪偏差
     checkRatio("faccessat(su)/getpid", rFaSu, 6.20, 900);
     checkRatio("faccessat2(su)/getpid", rFa2Su, 6.20, 900);
     checkRatio("readlinkat/getpid", rReadlink, 13.50, 2000);
-    (void)rTid; (void)rUname; (void)rStatfs; (void)rOpath;
+    (void)rTid; (void)rUname; (void)rFa2Nfl; (void)rFaH; (void)rFa2H;
+    (void)rNewStat; (void)rStatx; (void)rStatfs; (void)rOpath;
 
     if (flags >= 2) {
         item.weather = "RAIN";
@@ -1066,6 +1060,143 @@ ProbeItem probeSyscallTiming() {
         char sum[224];
         snprintf(sum, sizeof(sum), "prio=%.2fx · io=%.2fx · fa=%.2fx · fa2=%.2fx · fstat=%.2fx",
                  rGetPrio.ratio, rIoPrio.ratio, rFaSu.ratio, rFa2Su.ratio, rFstat.ratio);
+        item.summary = sum;
+    }
+    return item;
+}
+
+// 9c2. newfstatat / statx 专项直接 A/B 交错侧信道探针
+// 9c2. 路径查找与统计系统调用双向交替 A/B 侧信道探针
+ProbeItem probeStatSideChannel() {
+    ProbeItem item{"stat_sidechannel", "timing", "路径/统计系统调用双向交替 A/B 侧信道", "SUN", "", ""};
+    const int W = 80;
+    const int N = 500;
+    const char *hosts = "/system/etc/hosts";
+    const char *suPath = "/system/bin/su";
+    int hostFd = (int)qy_sys_openat(AT_FDCWD, hosts, O_RDONLY | O_CLOEXEC, 0);
+
+    std::string p420 = "/system/";
+    while (p420.size() < 408) p420 += "./";
+    p420 += "etc/hosts";
+
+    uint8_t rawSt[512]{};
+    struct statx sx{};
+    struct qy_kstatfs kfs{};
+
+    struct PairRes {
+        const char *tag;
+        uint64_t aMed, bMed;
+        uint64_t aP10, aP90, bP10, bP90;
+        double ratio;
+        long long diff;
+        bool flagged;
+    };
+    std::vector<PairRes> out;
+    int hits = 0;
+
+    auto runPair = [&](const char *tag, auto fnA, auto fnB, double maxRatio, uint64_t minDiff, bool check) {
+        auto nowNs = []() -> uint64_t {
+            struct timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        };
+        for (int i = 0; i < W; i++) { fnA(); fnB(); }
+        std::vector<uint64_t> sa((size_t)N), sb((size_t)N);
+        for (int i = 0; i < N; i++) {
+            uint64_t t0, t1;
+            if ((i & 1) == 0) {
+                t0 = nowNs(); fnA(); t1 = nowNs(); sa[(size_t)i] = t1 - t0;
+                t0 = nowNs(); fnB(); t1 = nowNs(); sb[(size_t)i] = t1 - t0;
+            } else {
+                t0 = nowNs(); fnB(); t1 = nowNs(); sb[(size_t)i] = t1 - t0;
+                t0 = nowNs(); fnA(); t1 = nowNs(); sa[(size_t)i] = t1 - t0;
+            }
+        }
+        std::sort(sa.begin(), sa.end());
+        std::sort(sb.begin(), sb.end());
+        uint64_t am = sa[(size_t)(N / 2)], bm = sb[(size_t)(N / 2)];
+        double ratio = (am > 0) ? ((double)bm / (double)am) : 0.0;
+        long long diff = (long long)bm - (long long)am;
+        bool bad = check && (am > 0) &&
+                   ((ratio > maxRatio && diff > (long long)minDiff) ||
+                    (bm > 0 && ((double)am / (double)bm) > maxRatio && (-diff) > (long long)minDiff));
+        if (bad) hits++;
+        out.push_back({tag, am, bm, sa[(size_t)(N / 10)], sa[(size_t)(N * 9 / 10)],
+                       sb[(size_t)(N / 10)], sb[(size_t)(N * 9 / 10)], ratio, diff, bad});
+    };
+
+    runPair("statfs -> newfstatat(hosts)",
+            [&]() { qy_sys_statfs(hosts, &kfs); },
+            [&]() { qy_sys_newfstatat(AT_FDCWD, hosts, rawSt, 0); },
+            1.30, 250, true);
+    runPair("statfs -> statx(hosts)",
+            [&]() { qy_sys_statfs(hosts, &kfs); },
+            [&]() { qy_sys_statx(AT_FDCWD, hosts, 0, STATX_BASIC_STATS, &sx); },
+            1.30, 250, true);
+    runPair("statfs -> newfstatat(su)",
+            [&]() { qy_sys_statfs(suPath, &kfs); },
+            [&]() { qy_sys_newfstatat(AT_FDCWD, suPath, rawSt, 0); },
+            1.35, 250, true);
+    runPair("statfs -> statx(su)",
+            [&]() { qy_sys_statfs(suPath, &kfs); },
+            [&]() { qy_sys_statx(AT_FDCWD, suPath, 0, STATX_BASIC_STATS, &sx); },
+            1.35, 250, true);
+    runPair("faccessat -> faccessat2(su)",
+            [&]() { qy_sys_faccessat(AT_FDCWD, suPath, F_OK); },
+            [&]() { qy_sys_faccessat2(AT_FDCWD, suPath, F_OK, 0); },
+            1.25, 160, true);
+    runPair("faccessat -> faccessat2(ho)",
+            [&]() { qy_sys_faccessat(AT_FDCWD, hosts, F_OK); },
+            [&]() { qy_sys_faccessat2(AT_FDCWD, hosts, F_OK, 0); },
+            1.25, 160, true);
+    runPair("faccessat -> openat(su)",
+            [&]() { qy_sys_faccessat(AT_FDCWD, suPath, F_OK); },
+            [&]() {
+                long f = qy_sys_openat(AT_FDCWD, suPath, O_RDONLY | O_CLOEXEC, 0);
+                if (f >= 0) qy_sys_close((int)f);
+            },
+            2.25, 1100, true);
+    runPair("newfstatat -> statx(hosts)",
+            [&]() { qy_sys_newfstatat(AT_FDCWD, hosts, rawSt, 0); },
+            [&]() { qy_sys_statx(AT_FDCWD, hosts, 0, STATX_BASIC_STATS, &sx); },
+            1.30, 250, true);
+    runPair("nfa(0) -> nfa(NOFOLLOW)",
+            [&]() { qy_sys_newfstatat(AT_FDCWD, hosts, rawSt, 0); },
+            [&]() { qy_sys_newfstatat(AT_FDCWD, hosts, rawSt, 0x100); },
+            1.30, 250, true);
+    if (hostFd >= 0) {
+        runPair("fstat(fd) -> statx(EMPTY)",
+                [&]() { qy_sys_fstat(hostFd, rawSt); },
+                [&]() { qy_sys_statx(hostFd, "", 0x1000, STATX_BASIC_STATS, &sx); },
+                2.40, 500, true);
+        qy_sys_close(hostFd);
+    }
+    runPair("nfa(hosts) -> nfa(p420)",
+            [&]() { qy_sys_newfstatat(AT_FDCWD, hosts, rawSt, 0); },
+            [&]() { qy_sys_newfstatat(AT_FDCWD, p420.c_str(), rawSt, 0); },
+            2.50, 1200, false);
+
+    item.detail = "500次双向交替 A/B 采样 (奇偶轮换顺序消除偏差 | ns: A_med vs B_med | B/A | diff)\n";
+    for (const auto &r : out) {
+        char line[224];
+        snprintf(line, sizeof(line), "%-28s %5llu[%llu..%llu] vs %5llu[%llu..%llu] | %.2fx (%+lldns)%s\n",
+                 r.tag,
+                 (unsigned long long)r.aMed, (unsigned long long)r.aP10, (unsigned long long)r.aP90,
+                 (unsigned long long)r.bMed, (unsigned long long)r.bP10, (unsigned long long)r.bP90,
+                 r.ratio, r.diff, r.flagged ? "  <-- [异常]" : "");
+        item.detail += line;
+    }
+
+    if (hits >= 2) {
+        item.weather = "RAIN";
+        item.summary = "命中 " + std::to_string(hits) + " 项双向交替侧信道异常";
+    } else if (hits == 1) {
+        item.weather = "CLOUD";
+        item.summary = "发现 1 项双向交替侧信道偏差";
+    } else {
+        char sum[192];
+        snprintf(sum, sizeof(sum), "nfa/statfs=%.2fx · fa2/fa=%.2fx · open/fa=%.2fx",
+                 out[0].ratio, out[4].ratio, out[6].ratio);
         item.summary = sum;
     }
     return item;
@@ -1275,6 +1406,280 @@ ProbeItem probeProcEnviron() {
     return item;
 }
 
+// 9e. 磁盘 ELF vs 内存代码段逐字节校验（抓函数中段 Inline Hook / 内存补丁）
+ProbeItem probeElfTextIntegrity() {
+    ProbeItem item{"elf_text_integrity", "hook", "磁盘 vs 内存代码段逐字节校验", "SUN", "", ""};
+
+    struct ElfObj {
+        uintptr_t base;
+        std::string name;
+        std::vector<ElfW(Phdr)> phdrs;
+    };
+    std::vector<ElfObj> objs;
+    dl_iterate_phdr([](struct dl_phdr_info *info, size_t, void *data) -> int {
+        auto *v = static_cast<std::vector<ElfObj> *>(data);
+        const char *nm = info->dlpi_name ? info->dlpi_name : "";
+        if (!nm || nm[0] != '/') return 0;
+        if (strstr(nm, "libc.so") || strstr(nm, "libdl.so") || strstr(nm, "libart.so")) {
+            ElfObj o;
+            o.base = (uintptr_t)info->dlpi_addr;
+            o.name = nm;
+            for (int i = 0; i < info->dlpi_phnum; i++) {
+                if (info->dlpi_phdr[i].p_type == PT_LOAD && (info->dlpi_phdr[i].p_flags & PF_X)) {
+                    o.phdrs.push_back(info->dlpi_phdr[i]);
+                }
+            }
+            if (!o.phdrs.empty()) v->push_back(std::move(o));
+        }
+        return 0;
+    }, &objs);
+
+    struct SymTarget {
+        const char *label;
+        const char *sym;
+    };
+    const SymTarget syms[] = {
+        {"libc.openat", "openat"},
+        {"libc.faccessat", "faccessat"},
+        {"libc.newfstatat", "fstatat"},
+        {"libc.statx", "statx"},
+        {"libc.readlinkat", "readlinkat"},
+        {"libc.statfs", "statfs"},
+        {"libc.__system_property_find", "__system_property_find"},
+        {"libdl.dlopen", "dlopen"}
+    };
+
+    SafeMemReader mem;
+    int checked = 0;
+    int mismatch = 0;
+
+    auto verifyPtr = [&](const char *label, void *ptr) {
+        if (!ptr) return;
+        Dl_info dli{};
+        if (!dladdr(ptr, &dli) || !dli.dli_fname) return;
+        uintptr_t addr = (uintptr_t)ptr;
+        for (const auto &o : objs) {
+            if (o.name != dli.dli_fname) continue;
+            uintptr_t vaddr = addr - o.base;
+            for (const auto &ph : o.phdrs) {
+                if (vaddr >= ph.p_vaddr && vaddr + 64 <= ph.p_vaddr + ph.p_memsz) {
+                    long long foff = (long long)(ph.p_offset + (vaddr - ph.p_vaddr));
+                    long fd = qy_sys_openat(AT_FDCWD, o.name.c_str(), O_RDONLY | O_CLOEXEC, 0);
+                    if (fd < 0) return;
+                    uint8_t diskBuf[64]{}, memBuf[64]{};
+                    long pr = qy_sys_pread64((int)fd, diskBuf, sizeof(diskBuf), foff);
+                    qy_sys_close((int)fd);
+                    if (pr != (long)sizeof(diskBuf)) return;
+                    if (!mem.read(ptr, memBuf, sizeof(memBuf))) return;
+                    checked++;
+                    if (memcmp(diskBuf, memBuf, sizeof(diskBuf)) != 0) {
+                        mismatch++;
+                        char line[256];
+                        snprintf(line, sizeof(line), "[篡改] %s (%s @ 0x%llx) 内存与磁盘前64字节不一致！\n",
+                                 label, o.name.c_str(), (unsigned long long)foff);
+                        item.detail += line;
+                    } else {
+                        char line[192];
+                        snprintf(line, sizeof(line), "%s: 64B 一致 (%s)\n", label, o.name.c_str());
+                        item.detail += line;
+                    }
+                    return;
+                }
+            }
+        }
+    };
+
+    for (const auto &st : syms) {
+        verifyPtr(st.label, dlsym(RTLD_DEFAULT, st.sym));
+    }
+
+    if (mismatch > 0) {
+        item.weather = "RAIN";
+        item.summary = "发现 " + std::to_string(mismatch) + " 个关键符号内存代码段与磁盘不一致！";
+    } else if (checked == 0) {
+        item.weather = "CLOUD";
+        item.summary = "未能完成磁盘与内存代码段比对";
+    } else {
+        item.summary = "已逐字节核对 " + std::to_string(checked) + " 组关键函数 64B 代码段，与磁盘完全一致";
+    }
+    return item;
+}
+
+// 9f. 系统只读挂载完整性 + PATH 全路径裸扫描
+ProbeItem probeFsRoAndPath() {
+    ProbeItem item{"fs_ro_path_audit", "vfs", "系统只读挂载校验 & PATH 环境变量扫描", "SUN", "", ""};
+    std::string mi = readRawFile("/proc/self/mountinfo", 512 * 1024);
+    int rwSys = 0;
+    std::string rwHits;
+
+    size_t pos = 0;
+    while (pos < mi.size()) {
+        size_t nl = mi.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? mi.substr(pos) : mi.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? mi.size() : nl + 1;
+        if (line.empty()) continue;
+
+        // 第 5 列挂载点，第 6 列挂载选项
+        std::string mp, opts;
+        int col = 0;
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && line[i] == ' ') i++;
+            size_t j = i;
+            while (j < line.size() && line[j] != ' ') j++;
+            if (col == 4) mp = line.substr(i, j - i);
+            else if (col == 5) { opts = line.substr(i, j - i); break; }
+            col++;
+            i = j;
+        }
+        if ((mp == "/" || mp == "/system" || mp == "/vendor" || mp == "/product" ||
+             mp == "/system_ext" || mp == "/odm") &&
+            (opts == "rw" || opts.find("rw,") == 0 || opts.find(",rw") != std::string::npos)) {
+            rwSys++;
+            rwHits += "[RW分区] " + mp + " (" + opts + ")\n";
+        }
+    }
+
+    const char *envPath = getenv("PATH");
+    std::string pathStr = (envPath && envPath[0])
+        ? std::string(envPath)
+        : "/system/bin:/system/xbin:/vendor/bin:/product/bin:/sbin";
+    const char *bins[] = {"su", "magisk", "ksud", "apd", "busybox", "resetprop"};
+    int pathHits = 0;
+    int dirsChecked = 0;
+    std::string binHits;
+
+    size_t p0 = 0;
+    while (p0 < pathStr.size()) {
+        size_t colon = pathStr.find(':', p0);
+        std::string dir = (colon == std::string::npos) ? pathStr.substr(p0) : pathStr.substr(p0, colon - p0);
+        p0 = (colon == std::string::npos) ? pathStr.size() : colon + 1;
+        if (dir.empty()) continue;
+        dirsChecked++;
+        for (const char *b : bins) {
+            std::string full = dir + "/" + b;
+            long rc = qy_sys_faccessat(AT_FDCWD, full.c_str(), F_OK);
+            if (rc == 0) {
+                pathHits++;
+                binHits += "[PATH命中] " + full + "\n";
+            }
+        }
+    }
+
+    item.detail = "PATH=" + pathStr + "\n检查目录数=" + std::to_string(dirsChecked) +
+                  " · 异常RW系统挂载=" + std::to_string(rwSys) +
+                  " · PATH命中二进制=" + std::to_string(pathHits) + "\n";
+    if (!rwHits.empty()) item.detail += "\n" + rwHits;
+    if (!binHits.empty()) item.detail += "\n" + binHits;
+
+    if (rwSys > 0 || pathHits > 0) {
+        item.weather = "RAIN";
+        item.summary = "命中 RW 系统分区(" + std::to_string(rwSys) + ") 或 PATH 工具(" + std::to_string(pathHits) + ")！";
+    } else {
+        item.summary = "系统分区全部只读，PATH(" + std::to_string(dirsChecked) + " 目录) 未见 su/magisk/busybox";
+    }
+    return item;
+}
+
+// 9g. 线程名 (getdents64) + /proc/net/unix & tcp 端口扫描
+ProbeItem probeNetUnixProc() {
+    ProbeItem item{"net_unix_proc", "process", "注入线程名 & UnixSocket / 调试端口扫描", "SUN", "", ""};
+    int taskHits = 0;
+    int taskTotal = 0;
+    std::string taskLog;
+
+    long dfd = qy_sys_openat(AT_FDCWD, "/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd >= 0) {
+        char dbuf[4096];
+        while (true) {
+            long nread = qy_sys_getdents64((int)dfd, dbuf, sizeof(dbuf));
+            if (nread <= 0) break;
+            long bpos = 0;
+            while (bpos < nread) {
+                struct linux_dirent64_min {
+                    uint64_t d_ino;
+                    int64_t d_off;
+                    unsigned short d_reclen;
+                    unsigned char d_type;
+                    char d_name[1];
+                };
+                auto *d = reinterpret_cast<linux_dirent64_min *>(dbuf + bpos);
+                bpos += d->d_reclen;
+                if (d->d_name[0] == '.') continue;
+                taskTotal++;
+                char cpath[96];
+                snprintf(cpath, sizeof(cpath), "/proc/self/task/%s/comm", d->d_name);
+                std::string comm = trimCopy(readRawFile(cpath, 64));
+                if (!comm.empty() &&
+                    (strcasestr(comm.c_str(), "frida") ||
+                     strcasestr(comm.c_str(), "gum-js") ||
+                     strcasestr(comm.c_str(), "gmain") ||
+                     strcasestr(comm.c_str(), "gdbus") ||
+                     strcasestr(comm.c_str(), "lsposed") ||
+                     strcasestr(comm.c_str(), "zygisk"))) {
+                    taskHits++;
+                    taskLog += "[异常线程] tid=" + std::string(d->d_name) + " comm=" + comm + "\n";
+                }
+            }
+        }
+        qy_sys_close((int)dfd);
+    }
+
+    long unixRc = 0;
+    std::string unixRaw = readRawFileRc("/proc/net/unix", unixRc, 512 * 1024);
+    int unixHits = 0;
+    std::string unixLog;
+    if (!unixRaw.empty()) {
+        size_t pos = 0;
+        while (pos < unixRaw.size()) {
+            size_t nl = unixRaw.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? unixRaw.substr(pos) : unixRaw.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? unixRaw.size() : nl + 1;
+            if (strcasestr(line.c_str(), "magisk") ||
+                strcasestr(line.c_str(), "zygisk") ||
+                strcasestr(line.c_str(), "kernelsu") ||
+                strcasestr(line.c_str(), "apatch") ||
+                strcasestr(line.c_str(), "lsposed") ||
+                strcasestr(line.c_str(), "frida")) {
+                unixHits++;
+                unixLog += "[UnixSocket] " + line + "\n";
+            }
+        }
+    }
+
+    long tcpRc = 0;
+    std::string tcpRaw = readRawFileRc("/proc/net/tcp", tcpRc, 256 * 1024);
+    std::string tcp6Raw = readRawFile("/proc/net/tcp6", 256 * 1024);
+    std::string tcpAll = tcpRaw + "\n" + tcp6Raw;
+    int portHits = 0;
+    std::string portLog;
+    const char *badPorts[] = {":69A2 ", ":5D8A ", ":15B3 "}; // 27042 (Frida), 23946 (IDA), 5555 (ADB TCP)
+    const char *portNames[] = {"27042(Frida)", "23946(IDA)", "5555(ADB_TCP)"};
+    for (int i = 0; i < 3; i++) {
+        if (tcpAll.find(badPorts[i]) != std::string::npos) {
+            portHits++;
+            portLog += std::string("[监听端口] ") + portNames[i] + "\n";
+        }
+    }
+
+    item.detail = "扫描线程数=" + std::to_string(taskTotal) +
+                  " (异常=" + std::to_string(taskHits) + ")" +
+                  " · proc_unix_rc=" + std::to_string(unixRc) + " (命中=" + std::to_string(unixHits) + ")" +
+                  " · proc_tcp_rc=" + std::to_string(tcpRc) + " (端口命中=" + std::to_string(portHits) + ")\n";
+    if (!taskLog.empty()) item.detail += "\n" + taskLog;
+    if (!unixLog.empty()) item.detail += "\n" + unixLog;
+    if (!portLog.empty()) item.detail += "\n" + portLog;
+
+    if (taskHits > 0 || unixHits > 0 || portHits > 0) {
+        item.weather = "RAIN";
+        item.summary = "命中注入线程(" + std::to_string(taskHits) + ") / Socket(" +
+                       std::to_string(unixHits) + ") / 调试端口(" + std::to_string(portHits) + ")！";
+    } else {
+        item.summary = "扫描 " + std::to_string(taskTotal) + " 个线程与网络节点，未见注入或调试端口特征";
+    }
+    return item;
+}
+
 // 10. Bionic Linker 账本 (dl_iterate_phdr + r_debug + linker_alloc 步长空洞)
 ProbeItem probeLinkerIntegrity() {
     ProbeItem item{"linker_audit", "linker", "Bionic Linker 账本与 solist 空洞审计", "SUN", "", ""};
@@ -1449,12 +1854,6 @@ ProbeItem probeLinkerIntegrity() {
     return item;
 }
 
-std::string trimCopy(const std::string &s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\n' || s[a] == '\r' || s[a] == '\t' || s[a] == '\0')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\t' || s[b - 1] == '\0')) b--;
-    return s.substr(a, b - a);
-}
 
 int readSelinuxClassIdx(const char *cls) {
     char p[128];
@@ -1571,10 +1970,14 @@ Java_qy_android_test_NativeProbe_runNativeAudit(JNIEnv *env, jclass cls, jintArr
     qyReportStep(env, cls, "mem_maps_elf");         runOne("mem_maps_elf", probeMapsAndHiddenElf(dataDir));
     qyReportStep(env, cls, "native_inline_hook");   runOne("native_inline_hook", probeNativeHooks(env));
     qyReportStep(env, cls, "syscall_matrix");       runOne("syscall_matrix", probeSyscallTiming());
+    qyReportStep(env, cls, "stat_sidechannel");     runOne("stat_sidechannel", probeStatSideChannel());
     qyReportStep(env, cls, "vfs_edge_cases");       runOne("vfs_edge_cases", probeVfsEdgeCases());
     qyReportStep(env, cls, "zw_behavior");          runOne("zw_behavior", probeZwBehavior(extDir));
     qyReportStep(env, cls, "proc_environ");         runOne("proc_environ", probeProcEnviron());
     qyReportStep(env, cls, "linker_audit");         runOne("linker_audit", probeLinkerIntegrity());
+    qyReportStep(env, cls, "elf_text_integrity");   runOne("elf_text_integrity", probeElfTextIntegrity());
+    qyReportStep(env, cls, "fs_ro_path_audit");     runOne("fs_ro_path_audit", probeFsRoAndPath());
+    qyReportStep(env, cls, "net_unix_proc");        runOne("net_unix_proc", probeNetUnixProc());
 
     std::string json = "[";
     for (size_t i = 0; i < items.size(); i++) {
