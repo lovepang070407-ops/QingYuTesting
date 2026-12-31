@@ -68,6 +68,7 @@ fun QingYuScreen() {
     var running by remember { mutableStateOf(false) }
     var activeStep by remember { mutableStateOf("") }
     var extraUidInput by remember { mutableStateOf("") }
+    var extraPathInput by remember { mutableStateOf("") }
     var expandedIds by remember { mutableStateOf(setOf<String>()) }
 
     fun runAudit() {
@@ -78,7 +79,7 @@ fun QingYuScreen() {
             NativeProbe.stepListener = { s -> scope.launch(Dispatchers.Main) { activeStep = s } }
             try {
                 results = withContext(Dispatchers.IO) {
-                    NativeProbe.collectAudit(context, extraUidInput)
+                    NativeProbe.collectAudit(context, extraUidInput, extraPathInput)
                 }
             } finally {
                 NativeProbe.stepListener = null
@@ -116,7 +117,7 @@ fun QingYuScreen() {
                     Column {
                         Text("晴雨测试 QingYu", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "v0.0.0-dev · Android ${Build.VERSION.RELEASE} (${Build.SUPPORTED_ABIS.firstOrNull() ?: ""})",
+                            "Android ${Build.VERSION.RELEASE} (${Build.SUPPORTED_ABIS.firstOrNull() ?: ""})",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
                         )
@@ -127,7 +128,7 @@ fun QingYuScreen() {
                         enabled = results.isNotEmpty(),
                         onClick = {
                             val report = buildString {
-                                appendLine("# 晴雨测试报告 (v0.0.0-dev)")
+                                appendLine("# 晴雨测试报告")
                                 appendLine("- 设备: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
                                 appendLine("- 系统: Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT}")
                                 appendLine("- 汇总: 晴=$sunCount 阴=$cloudCount 雨=$rainCount")
@@ -209,6 +210,20 @@ fun QingYuScreen() {
                 singleLine = true,
                 label = { Text("附加测试 UID（可选，逗号分隔，测 hide_uids）") },
                 placeholder = { Text("例如 10314") },
+                trailingIcon = {
+                    IconButton(enabled = !running, onClick = { runAudit() }) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = "运行")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = extraPathInput,
+                onValueChange = { extraPathInput = it },
+                singleLine = true,
+                label = { Text("附加 VFS 测试路径（可选，测 p420 / statfs）") },
+                placeholder = { Text("例如 /system/etc/hosts") },
                 trailingIcon = {
                     IconButton(enabled = !running, onClick = { runAudit() }) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = "运行")

@@ -1,23 +1,22 @@
 # 晴雨测试 / QingYuTesting
 
-Android 运行环境一致性与完整性基准检测工具（`qy.android.test`，纯沙盒非 Root，支持 16KB 页对齐）。
+Android 设备完整性与内核一致性基准测试工具（`qy.android.test`，纯沙盒免 Root，支持 16KB 页对齐）。
 
-用天气状态直观展示每项检测结论：
-- **晴 (SUN)**：未发现异常
-- **阴 (CLOUD)**：存在可疑迹象或非量产状态
-- **雨 (RAIN)**：捕获到明确异常或不一致证据
+它不搞黑盒打分、不以“是否为 Google 硬件根证书”或“存在 ROM 原生 Overlay”作为一刀切红线，而是基于**内核与系统多视角不变量**，用直观的天气状态反映当前运行环境的健康程度：
+- **晴 (SUN)**：一致性与完整性校验正常
+- **阴 (CLOUD)**：存在非量产状态或可疑迹象
+- **雨 (RAIN)**：捕获到明确的篡改、隐藏残留或自相矛盾证据
 
-## 核心探测项
-- **裸 `svc #0` vs `libc` 交叉比对**（ARM64 内联汇编）
-- **VFS 路径规范化、`openat` 相对路径、`/proc/self/fd` 与 `fstatfs` 分区一致性**
-- **挂载表三表比对**（`mountinfo` / `mounts` / `mountstats`）与 **多进程挂载交叉视图**（`Main` / `Isolated` / `AppZygote`）
-- **`AppZygote` (`u:r:app_zygote`) SELinux Oracle**（正反对照组、`check_context`、`compute_av` 与原厂权限过度掩码反向检测）
-- **非对称系统调用探针矩阵**（500 次采样 `p10/med/p90`：`faccessat` vs `faccessat2`、`fstat`、`statx`、`readlinkat`、`statfs`、`getpriority`、`ioprio_get`）
-- **零宽字符行为副作用探测 (`hide_zw`)**
-- **Bionic Linker 账本审计**（`dl_iterate_phdr` + `DT_DEBUG → r_debug` + `[anon:linker_alloc]` 步长空洞）
-- **属性 `serial` 原始计数、`/proc/self/environ`、`maps` 隐藏 ELF、Native/JNI Inline Hook 扫描**
-- **KeyMint 硬件完整性校验**（不限厂商根锚点，验证 `Proof-of-Possession` 与 Android 12+ `PURPOSE_ATTEST_KEY` 批签）
-- **ART / Java `ClassLoader` 链与 `Modifier.isNative` 检查**
+## 测试覆盖维度
+- **系统调用与 VFS 一致性**：ARM64 裸 `svc #0` 与 `libc` 对照、路径规范化与长路径边界、跨调用错误码/分区特征/`/proc/self/fd` 校验
+- **挂载树与多进程交叉视图**：`mountinfo` / `mounts` / `mountstats` 三表对账、`STATX_MNT_ID` 对账、跨线程与跨沙盒（`Main` / `Isolated` / `AppZygote`）挂载一致性
+- **SELinux 策略与接口一致性**：基于 `AppZygote` 的多接口（`context` / `access` / `validatetrans` / `setxattr` / `status`）逻辑、并发与差分审计
+- **硬件与内核环境基线**：`KeyMint` 密钥真签与 `RootOfTrust`、`Bionic` 属性 `serial` 计数、`uname` 与 `/proc/version`、ARM64 `HWCAP` 与 `ID_AA64` / `cntfrq_el0` 自洽性
+- **进程与运行时完整性**：`/proc/self/maps` 隐藏 ELF、Bionic Linker 账本与空洞、磁盘/内存代码段比对、ART 方法标志与 `ClassLoader`、环境变量、线程与端口审计
+
+## 使用与排查文档
+- 普通用户遇到「阴 / 雨」怎么处理 → [普通用户排查指南](docs/USER_GUIDE.md)
+- 内核 / ROM / 框架开发者源码排查思路 → [开发者排查指南](docs/DEV_GUIDE.md)
 
 ## 本地编译
 依赖：JDK 17、Android SDK (`compileSdk 34`)、NDK `27.2.12479018`、CMake / Ninja。

@@ -29,7 +29,7 @@ object NativeProbe {
     }
 
     @JvmStatic
-    external fun runNativeAudit(watchUids: IntArray, dataDir: String, extDir: String): String
+    external fun runNativeAudit(watchUids: IntArray, dataDir: String, extDir: String, watchPath: String): String
 
     @JvmStatic
     external fun runSelinuxOracle(): String
@@ -37,7 +37,7 @@ object NativeProbe {
     @JvmStatic
     external fun collectSysMounts(): String
 
-    fun collectAudit(context: Context, extraUidInput: String): List<ProbeResult> {
+    fun collectAudit(context: Context, extraUidInput: String, extraPathInput: String = ""): List<ProbeResult> {
         val watchUids = linkedSetOf<Int>()
         extraUidInput.split(',', ' ', '\n').mapNotNull { it.trim().toIntOrNull() }
             .filter { it > 0 }
@@ -45,7 +45,7 @@ object NativeProbe {
 
         val dataDir = context.dataDir?.absolutePath ?: ""
         val extDir = context.getExternalFilesDir(null)?.absolutePath ?: ""
-        val rawJson = runNativeAudit(watchUids.toIntArray(), dataDir, extDir)
+        val rawJson = runNativeAudit(watchUids.toIntArray(), dataDir, extDir, extraPathInput.trim())
         val out = mutableListOf<ProbeResult>()
         val arr = JSONArray(rawJson)
         for (i in 0 until arr.length()) {

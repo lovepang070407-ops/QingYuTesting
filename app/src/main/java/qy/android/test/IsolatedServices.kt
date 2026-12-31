@@ -66,7 +66,7 @@ class IsolatedAuditService : Service() {
             val replyTo = msg.replyTo ?: return
             val data = Bundle().apply {
                 putString("isoMounts", runCatching { NativeProbe.collectSysMounts() }.getOrDefault(""))
-                putString("isoAudit", runCatching { NativeProbe.runNativeAudit(IntArray(0), "", "") }.getOrDefault(""))
+                putString("isoAudit", runCatching { NativeProbe.runNativeAudit(IntArray(0), "", "", "") }.getOrDefault(""))
             }
             val resp = Message.obtain(null, 2).apply { this.data = data }
             runCatching { replyTo.send(resp) }
