@@ -14,6 +14,9 @@
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
+#ifndef __NR_mkdirat
+#define __NR_mkdirat 34
+#endif
 #ifndef STATX_MNT_ID
 #define STATX_MNT_ID 0x00001000U
 #endif
@@ -1330,10 +1333,20 @@ ProbeItem probeMntIdAudit() {
                  cp, (unsigned long long)mid, found ? "ok" : "<-- [隐藏挂载ID泄露!]");
         pathLog += b;
     }
+    std::string uqLog;
     {
-        struct statx sxu{};
-        long ru = qy_sys_statx(AT_FDCWD, "/system/etc/hosts", 0, STATX_BASIC_STATS | STATX_MNT_ID_UNIQUE, &sxu);
-        if (ru == 0 && (sxu.stx_mask & STATX_MNT_ID_UNIQUE)) uniqueAvail = 1;
+        const char *uqPaths[] = {"/", "/system", "/vendor", "/product"};
+        for (const char *up : uqPaths) {
+            struct statx sxu{};
+            long ru = qy_sys_statx(AT_FDCWD, up, 0, STATX_BASIC_STATS | STATX_MNT_ID_UNIQUE, &sxu);
+            if (ru == 0 && (sxu.stx_mask & STATX_MNT_ID_UNIQUE)) {
+                uniqueAvail = 1;
+                char ub[128];
+                snprintf(ub, sizeof(ub), "  %-10s unique_mnt_id=%llu\n",
+                         up, (unsigned long long)qy_statx_mnt_id(sxu));
+                uqLog += ub;
+            }
+        }
     }
 
     // 50 轮全量读取 /proc/self/mountinfo 耗时观测 (跟踪 mnt1:1:1 kretprobe 成本)
@@ -1362,27 +1375,40 @@ ProbeItem probeMntIdAudit() {
     uint64_t tidMed = tidTimes[100] ? tidTimes[100] : 1;
     double perRowUs = nodes.empty() ? 0.0 : (miTimes[25] / 1000.0 / (double)nodes.size());
     double normRatio = (double)miTimes[25] / (double)tidMed;
+    double tidPerRow = nodes.empty() ? 0.0 : (normRatio / (double)nodes.size());
 
-    char hdr[360];
+    char hdr[384];
     snprintf(hdr, sizeof(hdr),
              "cpu=%d pinned=%d | mountinfo_rows=%zu unique_mnt_id=%d | statx抽检=%d 缺失ID=%d 孤儿pid=%d\n"
-             "read(/proc/self/mountinfo) 50轮: p25=%.1f us / med=%.1f us / p75=%.1f us (%.2f us/row | tid=%llu ns | %.0fx)\n",
+             "read(/proc/self/mountinfo) 50轮: p25=%.1f us / med=%.1f us / p75=%.1f us (%.2f us/row | tid=%llu ns | %.0fx | %.2f tid/row)\n",
              cpuPin.cpu, cpuPin.active ? 1 : 0, nodes.size(), uniqueAvail, checked, hiddenMntHits, orphanCnt,
              miTimes[12] / 1000.0, miTimes[25] / 1000.0, miTimes[37] / 1000.0,
-             perRowUs, (unsigned long long)tidMed, normRatio);
-    item.detail = std::string(hdr) + "\n[STATX_MNT_ID]\n" + pathLog;
+             perRowUs, (unsigned long long)tidMed, normRatio, tidPerRow);
+    item.detail = std::string(hdr) + "\n[STATX_MNT_ID]\n" + pathLog + (uqLog.empty() ? "" : "\n[STATX_MNT_ID_UNIQUE]\n" + uqLog);
     if (!orphanLog.empty()) item.detail += "\n[OrphanParent]\n" + orphanLog;
 
     if (hiddenMntHits > 0) {
         item.weather = "RAIN";
         item.summary = "发现 " + std::to_string(hiddenMntHits) + " 处 statx(STATX_MNT_ID) 不在 mountinfo 中（疑有隐藏挂载！）";
+    } else if (tidPerRow > 11.0) {
+        item.weather = "RAIN";
+        char sum[160];
+        snprintf(sum, sizeof(sum), "mountinfo 读取耗时严重异常 (%.2f tid/row, %.0fus)，疑似内核挂钩陷阱！",
+                 tidPerRow, miTimes[25] / 1000.0);
+        item.summary = sum;
     } else if (orphanCnt > 0) {
         item.weather = "CLOUD";
         item.summary = "STATX_MNT_ID 全部对账通过，但发现 " + std::to_string(orphanCnt) + " 条孤儿 parent_id";
+    } else if (tidPerRow > 7.5) {
+        item.weather = "CLOUD";
+        char sum[160];
+        snprintf(sum, sizeof(sum), "mnt_id 对账一致，但 mountinfo 读耗时偏高 (%.2f tid/row, %.0fus)",
+                 tidPerRow, miTimes[25] / 1000.0);
+        item.summary = sum;
     } else {
         char sum[160];
-        snprintf(sum, sizeof(sum), "%d 个关键路径 mnt_id 对账一致，无孤儿 parent_id (读=%.0fus)",
-                 checked, miTimes[25] / 1000.0);
+        snprintf(sum, sizeof(sum), "%d 个关键路径 mnt_id 对账一致，无孤儿 parent_id (读=%.0fus, %.2f tid/row)",
+                 checked, miTimes[25] / 1000.0, tidPerRow);
         item.summary = sum;
     }
     return item;
@@ -1792,10 +1818,48 @@ ProbeItem probeZwBehavior(const std::string &extFilesDir) {
              extFilesDir.c_str(), cFd, zFd, (zFd < 0 ? -zFd : 0), zAcc);
     item.detail = buf;
 
+    std::string subDir = extFilesDir + "/.qy_sub";
+    std::string ddCtrl = subDir + "/../.qy_dd_ctrl";
+    std::string ddZw = subDir + "/../\xe2\x80\x8b" ".qy_dd_zw";
+    qy_sys_unlinkat(AT_FDCWD, ddCtrl.c_str(), 0);
+    qy_sys_unlinkat(AT_FDCWD, ddZw.c_str(), 0);
+    qy_raw_syscall6(__NR_mkdirat, AT_FDCWD, (long)subDir.c_str(), 0700, 0, 0, 0);
+    long ddCFd = qy_sys_openat(AT_FDCWD, ddCtrl.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (ddCFd >= 0) qy_sys_close((int)ddCFd);
+    long ddZFd = qy_sys_openat(AT_FDCWD, ddZw.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (ddZFd >= 0) qy_sys_close((int)ddZFd);
+    long ddZAcc = (ddZFd >= 0) ? qy_sys_faccessat(AT_FDCWD, ddZw.c_str(), F_OK) : -999;
+    qy_sys_unlinkat(AT_FDCWD, ddCtrl.c_str(), 0);
+    if (ddZFd >= 0) qy_sys_unlinkat(AT_FDCWD, ddZw.c_str(), 0);
+    qy_sys_unlinkat(AT_FDCWD, subDir.c_str(), 0x200);
+
+    std::string shortZwData = "/sdcard/Android/\xe2\x80\x8b" "data";
+    std::string padZwData = "/sdcard/";
+    for (int pi = 0; pi < 196; pi++) padZwData += "./";
+    padZwData += "Android/\xe2\x80\x8b" "data";
+    long sZwRc = qy_sys_faccessat(AT_FDCWD, shortZwData.c_str(), F_OK);
+    long pZwRc = qy_sys_faccessat(AT_FDCWD, padZwData.c_str(), F_OK);
+
+    char exBuf[320];
+    snprintf(exBuf, sizeof(exBuf),
+             "dd_ctrl=%ld dd_zw=%ld dd_zw_acc=%ld\n"
+             "zw_trunc_probe(len=%zu): short=%ld padded=%ld\n",
+             ddCFd, ddZFd, ddZAcc, padZwData.size(), sZwRc, pZwRc);
+    item.detail += exBuf;
+
+    bool ddBug = (ddCFd >= 0 && (ddZFd < 0 || ddZAcc < 0));
+    bool truncBypass = (sZwRc < 0 && pZwRc == 0);
     if (cFd >= 0 && (zFd < 0 || zAcc < 0)) {
         item.weather = "RAIN";
         item.summary = "正常文件可建，但自身目录下零宽文件名被内核拦截 (zw_openat=" + std::to_string(zFd) + ")！";
         item.detail += "\n-> 实锤：内核在 /Android/data/ 前缀之后仍拦截了零宽字符（hide_zw 行为特征）！\n";
+    } else if (ddBug) {
+        item.weather = "RAIN";
+        item.summary = "sub/../ 私有目录零宽文件被内核误伤拦截 (dd_zw=" + std::to_string(ddZFd) + ")！";
+        item.detail += "\n-> 实锤：hide_zw 遇到 .. 直接无条件拦截！\n";
+    } else if (truncBypass) {
+        item.weather = "RAIN";
+        item.summary = "超长路径(>400B)绕过了 hide_zw 零宽拦截 (short=" + std::to_string(sZwRc) + ", pad=" + std::to_string(pZwRc) + ")！";
     } else if (cFd < 0) {
         item.weather = "CLOUD";
         item.summary = "对照文件创建失败 (rc=" + std::to_string(cFd) + ")";
@@ -2829,6 +2893,90 @@ Java_qy_android_test_NativeProbe_runSelinuxOracle(JNIEnv *env, jclass) {
                      valid ? 1 : 0, prc, pe, brc, be, r1, e1, b1 ? "*" : "");
             txLog += l;
         }
+        if (accessReadable) {
+            std::string sp260(260, ' ');
+            std::string sp300(300, ' ');
+            std::string pad400(400, 'A');
+            auto runBypassCheck = [&](const char *tag, const std::string &posReq,
+                                      const std::string &baseReq, const std::string &rsReq,
+                                      const std::string &zfReq) {
+                long prc = 0, brc = 0, r1 = 0, r2 = 0;
+                int pe = 0, be = 0, e1 = 0, e2 = 0;
+                txNode("/sys/fs/selinux/access", posReq.c_str(), prc, pe);
+                txNode("/sys/fs/selinux/access", baseReq.c_str(), brc, be);
+                txNode("/sys/fs/selinux/access", rsReq.c_str(), r1, e1);
+                txNode("/sys/fs/selinux/access", zfReq.c_str(), r2, e2);
+                bool valid = (prc > 0 && brc < 0 && be == EINVAL);
+                bool b1 = valid && ((r1 > 0) || (e1 != be && e1 != EACCES));
+                bool b2 = valid && ((r2 > 0) || (e2 != be && e2 != EACCES));
+                if (b1) txHits++;
+                if (b2) txHits++;
+                char l[288];
+                snprintf(l, sizeof(l), "%-14s v=%d pos=(%ld/%d) base=(%ld/%d) rs=(%ld/%d)%s zf=(%ld/%d)%s\n",
+                         tag, valid ? 1 : 0, prc, pe, brc, be, r1, e1, b1 ? "*" : "", r2, e2, b2 ? "*" : "");
+                txLog += l;
+            };
+            runBypassCheck(
+                "av+lead260SP",
+                sp260 + selfBaseCtx + " u:object_r:system_file:s0 " + std::to_string(clsFile),
+                sp260 + selfBaseCtx + " u:object_r:qy_nonexist_probe_9x:s0 " + std::to_string(clsFile),
+                sp260 + selfBaseCtx + " u:r:rs_core:s0 " + std::to_string(clsProc),
+                sp260 + selfBaseCtx + " u:object_r:zygisk_file:s0 " + std::to_string(clsFile));
+            runBypassCheck(
+                "av+mid300SP",
+                selfBaseCtx + sp300 + "u:object_r:system_file:s0 " + std::to_string(clsFile),
+                selfBaseCtx + sp300 + "u:object_r:qy_nonexist_probe_9x:s0 " + std::to_string(clsFile),
+                selfBaseCtx + sp300 + "u:r:rs_core:s0 " + std::to_string(clsProc),
+                selfBaseCtx + sp300 + "u:object_r:zygisk_file:s0 " + std::to_string(clsFile));
+            runBypassCheck(
+                "av+f4_400B",
+                selfBaseCtx + " u:object_r:system_file:s0 " + std::to_string(clsFile) + " " + pad400,
+                selfBaseCtx + " u:object_r:qy_nonexist_probe_9x:s0 " + std::to_string(clsFile) + " " + pad400,
+                selfBaseCtx + " u:r:rs_core:s0 " + std::to_string(clsProc) + " " + pad400,
+                selfBaseCtx + " u:object_r:zygisk_file:s0 " + std::to_string(clsFile) + " " + pad400);
+            // 260 前导空格绕过 compute_av 权限位掩码探测
+            {
+                std::string spReq = sp260 + "u:r:zygote:s0 u:object_r:adb_data_file:s0 " + std::to_string(clsFile);
+                uint32_t al = 0, dec = 0, aa = 0, ad = 0, sq = 0;
+                long fd = qy_sys_openat(AT_FDCWD, "/sys/fs/selinux/access", O_RDWR | O_CLOEXEC, 0);
+                if (fd >= 0) {
+                    long w = qy_sys_write((int)fd, spReq.c_str(), spReq.size());
+                    char resp[256]{};
+                    long r = (w > 0) ? qy_sys_read((int)fd, resp, sizeof(resp) - 1) : -1;
+                    qy_sys_close((int)fd);
+                    uint32_t fl = 0;
+                    if (r > 0 && sscanf(resp, "%x %x %x %x %u %x", &al, &dec, &aa, &ad, &sq, &fl) == 6) {
+                        bool leak = (bitFileRead != 0) && ((al & bitFileRead) != 0);
+                        if (leak) txHits++;
+                        char l[224];
+                        snprintf(l, sizeof(l), "av+260SP_delta zygote->adb_data: allow=0x%x hit=%d%s\n",
+                                 al, leak ? 1 : 0, leak ? "*" : "");
+                        txLog += l;
+                    }
+                }
+            }
+        }
+        {
+            std::string pad400(400, 'A');
+            const char *nodes[3] = {"/sys/fs/selinux/create", "/sys/fs/selinux/relabel", "/sys/fs/selinux/member"};
+            const char *names[3] = {"cr+f4_400B", "rl+f4_400B", "mb+f4_400B"};
+            for (int ni = 0; ni < 3; ni++) {
+                std::string pReq = selfBaseCtx + " u:object_r:system_file:s0 " + std::to_string(clsFile) + " " + pad400;
+                std::string bReq = selfBaseCtx + " u:r:rs_coreX:s0 " + std::to_string(clsProc) + " " + pad400;
+                std::string rReq = selfBaseCtx + " u:r:rs_core:s0 " + std::to_string(clsProc) + " " + pad400;
+                long prc = 0, brc = 0, r1 = 0; int pe = 0, be = 0, e1 = 0;
+                txNode(nodes[ni], pReq.c_str(), prc, pe);
+                txNode(nodes[ni], bReq.c_str(), brc, be);
+                txNode(nodes[ni], rReq.c_str(), r1, e1);
+                bool valid = (prc > 0 && brc < 0 && be == EINVAL);
+                bool b1 = valid && ((r1 > 0) || (e1 != be && e1 != EACCES));
+                if (b1) txHits++;
+                char l[240];
+                snprintf(l, sizeof(l), "%-14s v=%d pos=(%ld/%d) base=(%ld/%d) rs=(%ld/%d)%s\n",
+                         names[ni], valid ? 1 : 0, prc, pe, brc, be, r1, e1, b1 ? "*" : "");
+                txLog += l;
+            }
+        }
     }
 
     // 4d. 绑核双向交替 A/B 时序侧信道 (专抓 kp_se_pre len=0 早退 / BRK 陷阱 / rp_swa 缺过滤)
@@ -2844,7 +2992,7 @@ Java_qy_android_test_NativeProbe_runSelinuxOracle(JNIEnv *env, jclass) {
         snprintf(hdrAb, sizeof(hdrAb), "cpu=%d pinned=%d (200轮奇偶交替)\n", sePin.cpu, sePin.active ? 1 : 0);
         seTimeAbLog = hdrAb;
 
-        auto runSePair = [&](const char *tag, auto fnA, auto fnB, bool check) {
+        auto runSePair = [&](const char *tag, auto fnA, auto fnB, int checkMode) {
             const int W = 25, N = 200;
             for (int i = 0; i < W; i++) { fnA(); fnB(); }
             std::vector<uint64_t> sa((size_t)N), sb((size_t)N);
@@ -2864,13 +3012,16 @@ Java_qy_android_test_NativeProbe_runSelinuxOracle(JNIEnv *env, jclass) {
             double ratio = (am > 0) ? ((double)bm / (double)am) : 0.0;
             long long diff = (long long)bm - (long long)am;
             const char *flag = "";
-            if (check && am > 0 && bm > 0) {
+            if (checkMode == 1 && am > 0 && bm > 0) {
                 double hi = (bm > am) ? ratio : ((double)am / (double)bm);
                 uint64_t ad = (diff >= 0) ? (uint64_t)diff : (uint64_t)(-diff);
                 if (bm < am && hi > 1.12 && ad > 500) { seTimeRain++; flag = "  <-- [异常:早退变快]"; }
                 else if (bm < am && hi > 1.06 && ad > 250) { seTimeCloud++; flag = "  <-- [可疑:早退变快]"; }
-                else if (hi > 1.50 && ad > 800) { seTimeRain++; flag = "  <-- [异常]"; }
-                else if (hi > 1.25 && ad > 400) { seTimeCloud++; flag = "  <-- [可疑]"; }
+                else if (hi > 1.15 && ad > 500) { seTimeRain++; flag = "  <-- [异常:慢路径]"; }
+                else if (hi > 1.04 && ad > 180) { seTimeCloud++; flag = "  <-- [可疑:慢路径]"; }
+            } else if (checkMode == 2 && am > 0 && bm > am) {
+                if (ratio > 1.40 && (uint64_t)diff > 1200) { seTimeRain++; flag = "  <-- [异常:av陷阱过重]"; }
+                else if (ratio > 1.22 && (uint64_t)diff > 700) { seTimeCloud++; flag = "  <-- [可疑:av明显偏慢]"; }
             }
             char line[256];
             snprintf(line, sizeof(line), "%-28s %5llu[%llu..%llu] vs %5llu[%llu..%llu] | %.2fx (%+lldns)%s\n",
@@ -2888,41 +3039,46 @@ Java_qy_android_test_NativeProbe_runSelinuxOracle(JNIEnv *env, jclass) {
                       []() {
                           long f = qy_sys_openat(AT_FDCWD, "/sys/fs/selinux/context", O_WRONLY | O_CLOEXEC, 0);
                           if (f >= 0) qy_sys_close((int)f);
-                      }, false);
+                      }, 0);
             runSePair("gettid -> ctx(nonexist)",
                       []() { qy_sys_gettid(); },
-                      [&]() { testCtx("u:object_r:qy_nonexist_probe_9x:s0", tr, te); }, false);
+                      [&]() { testCtx("u:object_r:qy_nonexist_probe_9x:s0", tr, te); }, 0);
             runSePair("ctx(nonexist) -> ctx(rs_c)",
                       [&]() { testCtx("u:object_r:qy_nonexist_probe_9x:s0", tr, te); },
-                      [&]() { testCtx("u:r:rs_core:s0", tr, te); }, true);
+                      [&]() { testCtx("u:r:rs_core:s0", tr, te); }, 1);
             runSePair("ctx(nonexist) -> ctx(zf)",
                       [&]() { testCtx("u:object_r:qy_nonexist_probe_9x:s0", tr, te); },
-                      [&]() { testCtx("u:object_r:zygisk_file:s0", tr, te); }, true);
+                      [&]() { testCtx("u:object_r:zygisk_file:s0", tr, te); }, 1);
             runSePair("ctx(nonex+LF) -> ctx(rs+LF)",
                       [&]() { testCtxLen("u:object_r:qy_nonexist_probe_9x:s0\n", 35, tr, te); },
-                      [&]() { testCtxLen("u:r:rs_core:s0\n", 15, tr, te); }, true);
+                      [&]() { testCtxLen("u:r:rs_core:s0\n", 15, tr, te); }, 1);
             runSePair("ctx(nonexist) -> ctx(sys_f)",
                       [&]() { testCtx("u:object_r:qy_nonexist_probe_9x:s0", tr, te); },
-                      [&]() { testCtx("u:object_r:system_file:s0", tr, te); }, false);
+                      [&]() { testCtx("u:object_r:system_file:s0", tr, te); }, 0);
+        }
+        if (ctxOracleValid && accessReadable) {
+            runSePair("ctx(nonex) -> av(nonex)",
+                      [&]() { testCtx("u:object_r:qy_nonexist_probe_9x:s0", tr, te); },
+                      [&]() { txNode("/sys/fs/selinux/access", reqAvBase.c_str(), tr, te); }, 2);
         }
         if (accessReadable) {
             runSePair("gettid -> av(nonexist)",
                       []() { qy_sys_gettid(); },
-                      [&]() { txNode("/sys/fs/selinux/access", reqAvBase.c_str(), tr, te); }, false);
+                      [&]() { txNode("/sys/fs/selinux/access", reqAvBase.c_str(), tr, te); }, 0);
             runSePair("av(nonexist) -> av(rs_core)",
                       [&]() { txNode("/sys/fs/selinux/access", reqAvBase.c_str(), tr, te); },
-                      [&]() { txNode("/sys/fs/selinux/access", reqAvRs.c_str(), tr, te); }, true);
+                      [&]() { txNode("/sys/fs/selinux/access", reqAvRs.c_str(), tr, te); }, 1);
             runSePair("av(nonexist) -> av(zf)",
                       [&]() { txNode("/sys/fs/selinux/access", reqAvBase.c_str(), tr, te); },
-                      [&]() { txNode("/sys/fs/selinux/access", reqAvZf.c_str(), tr, te); }, true);
+                      [&]() { txNode("/sys/fs/selinux/access", reqAvZf.c_str(), tr, te); }, 1);
         }
         if (createOracleValid) {
             runSePair("cr(nonexist) -> cr(rs_core)",
                       [&]() { txNode("/sys/fs/selinux/create", reqCreateBase.c_str(), tr, te); },
-                      [&]() { txNode("/sys/fs/selinux/create", reqCreateRs.c_str(), tr, te); }, true);
+                      [&]() { txNode("/sys/fs/selinux/create", reqCreateRs.c_str(), tr, te); }, 1);
             runSePair("cr(nonexist) -> cr(zf)",
                       [&]() { txNode("/sys/fs/selinux/create", reqCreateBase.c_str(), tr, te); },
-                      [&]() { txNode("/sys/fs/selinux/create", reqCreateZf.c_str(), tr, te); }, true);
+                      [&]() { txNode("/sys/fs/selinux/create", reqCreateZf.c_str(), tr, te); }, 1);
         }
     }
 
