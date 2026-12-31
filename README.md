@@ -24,6 +24,9 @@ Android 设备完整性与内核一致性基准测试工具（`qy.android.test`�
 ./gradlew assembleDebug
 ```
 
+## 姊妹项目
+- **[模块工具箱 / ModulesToolbox](https://github.com/lovepang070407-ops/ModulesToolbox)** — 姊妹项目（纯 RootShell 模块化与运行时隐身方案；双方以“矛与盾”方式共同迭代打磨内核一致性与侧信道探针）
+
 ## License
 
 This project is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
