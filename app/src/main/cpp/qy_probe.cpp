@@ -659,6 +659,10 @@ ProbeItem probePropIntegrity() {
         "ro.boot.vbmeta.digest",
         "ro.debuggable",
         "ro.secure",
+        "ro.adb.secure",
+        "ro.boot.selinux",
+        "service.adb.root",
+        "service.adb.tcp.port",
         "ro.build.type",
         "ro.build.tags",
         "ro.build.fingerprint",
@@ -697,6 +701,8 @@ ProbeItem probePropIntegrity() {
         }
         if ((strcmp(name, "ro.debuggable") == 0 && po.val == "1") ||
             (strcmp(name, "ro.secure") == 0 && po.val == "0") ||
+            (strcmp(name, "ro.adb.secure") == 0 && po.val == "0") ||
+            (strcmp(name, "service.adb.root") == 0 && po.val == "1") ||
             (strcmp(name, "ro.build.tags") == 0 && po.val.find("test-keys") != std::string::npos) ||
             (strcmp(name, "ro.boot.flash.locked") == 0 && po.val == "0") ||
             (strcmp(name, "ro.boot.verifiedbootstate") == 0 && po.val != "green" && !po.val.empty())) {
