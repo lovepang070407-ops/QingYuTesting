@@ -1831,6 +1831,64 @@ ProbeItem probeVfsEdgeCases(const std::string &watchPath) {
                 item.detail += "  -> 异常：同一路径在 statx/fa/openat/openat2/statfs 间存在性与 errno 矛盾！\n";
             }
         }
+
+        // getdents64 vs lstatx 目录项存在性与 d_ino 对账 (4096B 分块压测 EOF 注入)
+        {
+            size_t sl = canon.rfind('/');
+            if (sl != std::string::npos && sl + 1 < canon.size()) {
+                std::string parentDir = (sl == 0) ? "/" : canon.substr(0, sl);
+                std::string baseName = canon.substr(sl + 1);
+                long dfd = qy_sys_openat(AT_FDCWD, parentDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (dfd >= 0) {
+                    bool gdFound = false;
+                    uint64_t gdIno = 0;
+                    unsigned char gdType = 0;
+                    char dbuf[4096];
+                    while (true) {
+                        long nr = qy_sys_getdents64((int)dfd, dbuf, sizeof(dbuf));
+                        if (nr <= 0) break;
+                        long bp = 0;
+                        while (bp < nr) {
+                            struct qy_dirent64 {
+                                uint64_t d_ino;
+                                int64_t d_off;
+                                unsigned short d_reclen;
+                                unsigned char d_type;
+                                char d_name[1];
+                            };
+                            auto *de = reinterpret_cast<qy_dirent64 *>(dbuf + bp);
+                            if (de->d_reclen < 20 || bp + de->d_reclen > nr) break;
+                            if (baseName == de->d_name) {
+                                gdFound = true;
+                                gdIno = de->d_ino;
+                                gdType = de->d_type;
+                            }
+                            bp += de->d_reclen;
+                        }
+                    }
+                    qy_sys_close((int)dfd);
+
+                    struct statx sxL{};
+                    long rL = qy_sys_statx(AT_FDCWD, canon.c_str(), 0x100, STATX_BASIC_STATS, &sxL);
+                    char gb[256];
+                    snprintf(gb, sizeof(gb), "  getdents64(%s): found=%d d_ino=%llu d_type=%u | lstatx=%ld ino=%llu\n",
+                             baseName.c_str(), gdFound ? 1 : 0, (unsigned long long)gdIno,
+                             (unsigned int)gdType, rL, (unsigned long long)sxL.stx_ino);
+                    item.detail += gb;
+
+                    if (rL == 0 && !gdFound) {
+                        rain++;
+                        item.detail += "  -> 异常：statx 存在但父目录 getdents64 未列出该条目（纯 VFS 新增漏注入）！\n";
+                    } else if (rL == -ENOENT && gdFound) {
+                        rain++;
+                        item.detail += "  -> 异常：statx 不存在但父目录 getdents64 仍列出该条目（remove 漏过滤）！\n";
+                    } else if (rL == 0 && gdFound && gdIno != 0 && sxL.stx_ino != 0 && gdIno != sxL.stx_ino) {
+                        rain++;
+                        item.detail += "  -> 异常：getdents64 d_ino 与 lstatx stx_ino 不一致！\n";
+                    }
+                }
+            }
+        }
         if ((sfsBase == 0) != (sfs420 == 0)) {
             rain++;
             item.detail += "  -> 异常：长路径 statfs 与短路径不一致！\n";
