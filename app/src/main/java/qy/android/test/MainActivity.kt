@@ -70,6 +70,7 @@ fun QingYuScreen() {
     var extraUidInput by remember { mutableStateOf("") }
     var extraPathInput by remember { mutableStateOf("") }
     var expandedIds by remember { mutableStateOf(setOf<String>()) }
+    var compatSdkMode by remember { mutableStateOf(false) }
 
     fun runAudit() {
         if (running) return
@@ -79,7 +80,7 @@ fun QingYuScreen() {
             NativeProbe.stepListener = { s -> scope.launch(Dispatchers.Main) { activeStep = s } }
             try {
                 results = withContext(Dispatchers.IO) {
-                    NativeProbe.collectAudit(context, extraUidInput, extraPathInput)
+                    NativeProbe.collectAudit(context, extraUidInput, extraPathInput, compatSdkMode)
                 }
             } finally {
                 NativeProbe.stepListener = null
@@ -202,6 +203,19 @@ fun QingYuScreen() {
                         }
                     }
                 }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !compatSdkMode,
+                    onClick = { if (compatSdkMode) { compatSdkMode = false; runAudit() } },
+                    label = { Text("严格裸机模式") }
+                )
+                FilterChip(
+                    selected = compatSdkMode,
+                    onClick = { if (!compatSdkMode) { compatSdkMode = true; runAudit() } },
+                    label = { Text("兼容商业SDK") }
+                )
             }
 
             OutlinedTextField(

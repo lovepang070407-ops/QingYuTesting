@@ -132,3 +132,161 @@ static inline long qy_sys_gettid(void) {
 static inline long qy_sys_uname(void *buf) {
     return qy_raw_syscall6(__NR_uname, (long)buf, 0, 0, 0, 0, 0);
 }
+
+#ifndef __NR_getxattr
+#define __NR_getxattr 8
+#endif
+#ifndef __NR_lgetxattr
+#define __NR_lgetxattr 9
+#endif
+#ifndef __NR_fgetxattr
+#define __NR_fgetxattr 10
+#endif
+#ifndef __NR_listxattr
+#define __NR_listxattr 11
+#endif
+#ifndef __NR_llistxattr
+#define __NR_llistxattr 12
+#endif
+#ifndef __NR_mkdirat
+#define __NR_mkdirat 34
+#endif
+#ifndef __NR_renameat
+#define __NR_renameat 38
+#endif
+#ifndef __NR_fchmodat
+#define __NR_fchmodat 53
+#endif
+#ifndef __NR_pipe2
+#define __NR_pipe2 59
+#endif
+#ifndef __NR_lseek
+#define __NR_lseek 62
+#endif
+#ifndef __NR_sendfile
+#define __NR_sendfile 71
+#endif
+#ifndef __NR_utimensat
+#define __NR_utimensat 88
+#endif
+#ifndef __NR_clock_gettime
+#define __NR_clock_gettime 113
+#endif
+#ifndef __NR_socketpair
+#define __NR_socketpair 199
+#endif
+#ifndef __NR_setsockopt
+#define __NR_setsockopt 208
+#endif
+#ifndef __NR_getsockopt
+#define __NR_getsockopt 209
+#endif
+#ifndef __NR_sendmsg
+#define __NR_sendmsg 211
+#endif
+#ifndef __NR_recvmsg
+#define __NR_recvmsg 212
+#endif
+#ifndef __NR_munmap
+#define __NR_munmap 215
+#endif
+#ifndef __NR_mmap
+#define __NR_mmap 222
+#endif
+#ifndef __NR_renameat2
+#define __NR_renameat2 276
+#endif
+#ifndef __NR_copy_file_range
+#define __NR_copy_file_range 285
+#endif
+#ifndef __NR_preadv2
+#define __NR_preadv2 286
+#endif
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+#ifndef __NR_statmount
+#define __NR_statmount 457
+#endif
+#ifndef __NR_listmount
+#define __NR_listmount 458
+#endif
+
+static inline long qy_sys_getxattr(const char *path, const char *name, void *val, size_t sz) {
+    return qy_raw_syscall6(__NR_getxattr, (long)path, (long)name, (long)val, (long)sz, 0, 0);
+}
+static inline long qy_sys_lgetxattr(const char *path, const char *name, void *val, size_t sz) {
+    return qy_raw_syscall6(__NR_lgetxattr, (long)path, (long)name, (long)val, (long)sz, 0, 0);
+}
+static inline long qy_sys_fgetxattr(int fd, const char *name, void *val, size_t sz) {
+    return qy_raw_syscall6(__NR_fgetxattr, fd, (long)name, (long)val, (long)sz, 0, 0);
+}
+static inline long qy_sys_listxattr(const char *path, char *list, size_t sz) {
+    return qy_raw_syscall6(__NR_listxattr, (long)path, (long)list, (long)sz, 0, 0, 0);
+}
+static inline long qy_sys_llistxattr(const char *path, char *list, size_t sz) {
+    return qy_raw_syscall6(__NR_llistxattr, (long)path, (long)list, (long)sz, 0, 0, 0);
+}
+static inline long qy_sys_mkdirat(int dfd, const char *path, int mode) {
+    return qy_raw_syscall6(__NR_mkdirat, dfd, (long)path, mode, 0, 0, 0);
+}
+static inline long qy_sys_renameat(int odfd, const char *opath, int ndfd, const char *npath) {
+    return qy_raw_syscall6(__NR_renameat, odfd, (long)opath, ndfd, (long)npath, 0, 0);
+}
+static inline long qy_sys_renameat2(int odfd, const char *opath, int ndfd, const char *npath, unsigned int flags) {
+    return qy_raw_syscall6(__NR_renameat2, odfd, (long)opath, ndfd, (long)npath, flags, 0);
+}
+static inline long qy_sys_fchmodat(int dfd, const char *path, int mode, int flags) {
+    return qy_raw_syscall6(__NR_fchmodat, dfd, (long)path, mode, flags, 0, 0);
+}
+static inline long qy_sys_fchmodat2(int dfd, const char *path, int mode, int flags) {
+    return qy_raw_syscall6(__NR_fchmodat2, dfd, (long)path, mode, flags, 0, 0);
+}
+static inline long qy_sys_pipe2(int fds[2], int flags) {
+    return qy_raw_syscall6(__NR_pipe2, (long)fds, flags, 0, 0, 0, 0);
+}
+static inline long qy_sys_lseek(int fd, long long off, int whence) {
+    return qy_raw_syscall6(__NR_lseek, fd, (long)off, whence, 0, 0, 0);
+}
+static inline long qy_sys_sendfile(int out_fd, int in_fd, long long *off, size_t count) {
+    return qy_raw_syscall6(__NR_sendfile, out_fd, in_fd, (long)off, (long)count, 0, 0);
+}
+static inline long qy_sys_utimensat(int dfd, const char *path, const void *times, int flags) {
+    return qy_raw_syscall6(__NR_utimensat, dfd, (long)path, (long)times, flags, 0, 0);
+}
+static inline long qy_sys_clock_gettime(int clk_id, void *tp) {
+    return qy_raw_syscall6(__NR_clock_gettime, clk_id, (long)tp, 0, 0, 0, 0);
+}
+static inline long qy_sys_socketpair(int domain, int type, int proto, int sv[2]) {
+    return qy_raw_syscall6(__NR_socketpair, domain, type, proto, (long)sv, 0, 0);
+}
+static inline long qy_sys_setsockopt(int fd, int lvl, int opt, const void *val, int len) {
+    return qy_raw_syscall6(__NR_setsockopt, fd, lvl, opt, (long)val, len, 0);
+}
+static inline long qy_sys_getsockopt(int fd, int lvl, int opt, void *val, void *len) {
+    return qy_raw_syscall6(__NR_getsockopt, fd, lvl, opt, (long)val, (long)len, 0);
+}
+static inline long qy_sys_sendmsg(int fd, const void *msg, int flags) {
+    return qy_raw_syscall6(__NR_sendmsg, fd, (long)msg, flags, 0, 0, 0);
+}
+static inline long qy_sys_recvmsg(int fd, void *msg, int flags) {
+    return qy_raw_syscall6(__NR_recvmsg, fd, (long)msg, flags, 0, 0, 0);
+}
+static inline long qy_sys_mmap(void *addr, size_t len, int prot, int flags, int fd, long long off) {
+    return qy_raw_syscall6(__NR_mmap, (long)addr, (long)len, prot, flags, fd, (long)off);
+}
+static inline long qy_sys_munmap(void *addr, size_t len) {
+    return qy_raw_syscall6(__NR_munmap, (long)addr, (long)len, 0, 0, 0, 0);
+}
+static inline long qy_sys_copy_file_range(int fd_in, long long *off_in, int fd_out, long long *off_out, size_t len, unsigned int flags) {
+    return qy_raw_syscall6(__NR_copy_file_range, fd_in, (long)off_in, fd_out, (long)off_out, (long)len, flags);
+}
+static inline long qy_sys_preadv2(int fd, const void *iov, int vlen, unsigned long pos_l, unsigned long pos_h, int flags) {
+    return qy_raw_syscall6(__NR_preadv2, fd, (long)iov, vlen, (long)pos_l, (long)pos_h, flags);
+}
+static inline long qy_sys_statmount(const void *req, void *buf, size_t bufsize, unsigned int flags) {
+    return qy_raw_syscall6(__NR_statmount, (long)req, (long)buf, (long)bufsize, flags, 0, 0);
+}
+static inline long qy_sys_listmount(const void *req, uint64_t *ids, size_t nr, unsigned int flags) {
+    return qy_raw_syscall6(__NR_listmount, (long)req, (long)ids, (long)nr, flags, 0, 0);
+}

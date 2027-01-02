@@ -77,7 +77,7 @@ class IsolatedAuditService : Service() {
 }
 
 object CrossProcessProbe {
-    private fun queryService(context: Context, cls: Class<*>, timeoutMs: Long = 4000L): Bundle? {
+    private fun queryService(context: Context, cls: Class<*>, timeoutMs: Long = 10000L): Bundle? {
         val latch = CountDownLatch(1)
         var result: Bundle? = null
         val handler = object : Handler(Looper.getMainLooper()) {
@@ -116,6 +116,7 @@ object CrossProcessProbe {
         val isoBundle = queryService(context, IsolatedAuditService::class.java)
         val azBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             queryService(context, AppZygoteAuditService::class.java)
+                ?: queryService(context, AppZygoteAuditService::class.java, 12000L)
         } else null
 
         // 1. app_zygote SELinux Oracle 结果
@@ -182,15 +183,17 @@ object CrossProcessProbe {
                 susInAny.forEach { appendLine("  $it") }
             }
         }
+        val missingView = isoSet.isEmpty() || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && preSet.isEmpty())
         val weather = when {
             susInAny.isNotEmpty() -> Weather.RAIN
-            extraInIso.isNotEmpty() || extraInPre.isNotEmpty() -> Weather.CLOUD
+            extraInIso.isNotEmpty() || extraInPre.isNotEmpty() || missingView -> Weather.CLOUD
             else -> Weather.SUN
         }
-        val summary = when (weather) {
-            Weather.RAIN -> "在隔离/Zygote 进程发现 ${susInAny.size} 条可疑挂载痕迹！"
-            Weather.CLOUD -> "隔离/Zygote 与主进程系统挂载视图不一致 (iso+${extraInIso.size}, az+${extraInPre.size})"
-            Weather.SUN -> "Main(${mainSet.size}) / Isolated(${isoSet.size}) / AppZygote(${preSet.size}) 系统挂载完全一致"
+        val summary = when {
+            susInAny.isNotEmpty() -> "在隔离/Zygote 进程发现 ${susInAny.size} 条可疑挂载痕迹！"
+            missingView -> "部分隔离进程挂载视图采集失败/超时 (Main=${mainSet.size}, Iso=${isoSet.size}, Az=${preSet.size})"
+            weather == Weather.CLOUD -> "隔离/Zygote 与主进程系统挂载视图不一致 (iso+${extraInIso.size}, az+${extraInPre.size})"
+            else -> "Main(${mainSet.size}) / Isolated(${isoSet.size}) / AppZygote(${preSet.size}) 系统挂载完全一致"
         }
         out.add(ProbeResult("cross_proc_mounts", "mount", "多进程系统挂载交叉视图", weather, summary, detail))
 
